@@ -43,6 +43,8 @@ so that GitHub can link it.
     cached tunnel, descriptor and introduction point history of one service,
     or of all of them.
   * The circuit expiry task no longer keeps a copy of the `HsId`.
+  * A connection attempt wipes its copies of the `HsId`, the blinded identity
+    and the subcredential when it ends.
 * `arti-client`
   * New `TorClient::forget_hs_client_state(&hsid)` and
     `TorClient::forget_all_hs_client_state()`, with the `onion-service-client`
@@ -50,8 +52,24 @@ so that GitHub can link it.
   * The `.onion` name inside a parsed `TorAddr` is held in a
     `Zeroizing<String>`, so it is wiped rather than just freed. As a side
     effect, the `Debug` output of such a `TorAddr` no longer shows the name.
+    The same goes for the copy of the `HsId` kept while connecting.
+  * `ErrorDetail::ObtainHsCircuit` keeps only a redacted name of the service
+    (always redacted, whatever the safe logging setting), not its `HsId`.
+  * The `onion-service-client` feature also enables `vanguards`. Upstream, a
+    client built without that feature uses no vanguards for its onion service
+    circuits, which makes guard discovery attacks easier. Now the default is
+    "lite" vanguards; set `mode = "full"` in `[vanguards]` for stronger
+    protection.
   * New example, [`onion-forget`](crates/arti-client/examples/onion-forget.rs),
     for checking the result by hand.
+* [`arti-hardening`](crates/arti-hardening) (new crate), for the parts that
+  concern the whole process:
+  * `ZeroizingAllocator`, a global allocator that wipes every block of memory
+    when it is freed, so that short-lived copies (formatted strings, key file
+    paths, old hash table storage) do not stay readable.
+  * `harden_process()`: on Linux it marks the process as not dumpable, which
+    stops other processes of the same user from attaching a debugger or
+    reading its memory, and disables core dumps.
 
 ### Using it
 
@@ -74,6 +92,22 @@ let stream = stream?;
 * On a client that has never been bootstrapped, these methods do nothing and
   return `Ok`.
 
+For the process as a whole, install the allocator and call `harden_process`
+first thing in `main`:
+
+```rust
+use arti_hardening::ZeroizingAllocator;
+
+#[global_allocator]
+static GLOBAL: ZeroizingAllocator = ZeroizingAllocator::new();
+
+fn main() -> anyhow::Result<()> {
+    arti_hardening::harden_process()?;
+    // ...
+    Ok(())
+}
+```
+
 ### Checking it
 
 The `onion-forget` example connects to an onion service, forgets it, and then
@@ -93,6 +127,9 @@ grep -a -i -c '<base32 part of the address>' dump.<PID>    # expect 0
 Run it again with a third argument, `keep`, to skip the forget step. Then the
 address is expected to show up in the dump.
 
+The example uses `ZeroizingAllocator` but does not call `harden_process`:
+with it, `gcore` running as the same user could not take the dump.
+
 ### Known limits
 
 These changes remove the long-lived copies. They do not make the address
@@ -101,24 +138,29 @@ impossible to find:
 * While a connection is being made (descriptor download, introduction,
   rendezvous), the address is necessarily in memory.
 * `HsId` is `Copy`, and its copies on the stack and in registers are not
-  wiped. Neither are the copies left behind when the cache's hash table grows
-  and moves to a new allocation.
+  wiped. Without `ZeroizingAllocator`, neither are the copies left behind when
+  the cache's hash table grows and moves to a new allocation.
 * If a keystore is enabled (the `keymgr` feature, which is part of `full`),
   every connection to an onion service builds key file paths that contain the
-  address, and frees them without wiping. If you do not use restricted
-  discovery keys, set `enabled = false` in `[storage.keystore]`.
-* `ErrorDetail::ObtainHsCircuit` carries the `HsId`, so keeping such errors
-  around keeps the address.
+  address. Only `ZeroizingAllocator` wipes them when they are freed. If you do
+  not use restricted discovery keys, set `enabled = false` in
+  `[storage.keystore]`.
 * Logging: do not install a `tracing` subscriber at `debug` or `trace` level
   for Arti, and never call `safelog::disable_safe_logging`. The `Display`
   output of a `TorAddr` shows the full address.
 * Copies held by the application itself are out of scope: a string literal in
   the binary, command line arguments, environment variables, or an HTTP `Host`
   header or TLS SNI sent over the stream.
-* Nothing here stops a dump from being taken. On Linux,
-  `prctl(PR_SET_DUMPABLE, 0)` blocks same-user debuggers and core dumps, and a
-  global allocator that zeroes memory on free removes most freed copies at
-  once. See also [`doc/dev/ZeroizeStrategy.md`](doc/dev/ZeroizeStrategy.md).
+* `harden_process` does not stop root (or `CAP_SYS_PTRACE`), and on systems
+  other than Linux it does less (other Unix systems) or nothing (Windows). See
+  also [`doc/dev/ZeroizeStrategy.md`](doc/dev/ZeroizeStrategy.md).
+
+### Repository
+
+GitHub Actions run `cargo fmt`, `clippy` and the tests of the changed crates,
+check that the whole workspace builds, and run `cargo audit` (also daily, to
+catch new advisories). The actions are pinned to commit hashes, and Dependabot
+keeps them up to date.
 
 ## Links:
 
