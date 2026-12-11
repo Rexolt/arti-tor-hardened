@@ -1,0 +1,9 @@
+# Keep the commit-pinned GitHub Actions up to date.
+# (Rust dependencies follow upstream Arti; Dependabot security updates
+# are enabled for them in the repository settings.)
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
