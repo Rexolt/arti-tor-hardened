@@ -7907,6 +7907,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "web-time-compat",
+ "zeroize",
 ]
 
 [[package]]

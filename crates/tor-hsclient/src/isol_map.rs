@@ -1,7 +1,9 @@
 //! Data structure `MultikeyIsolatedMap` indexed by multiple keys and an isolation
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::fmt::{self, Debug};
+use std::hash::{Hash, Hasher};
 
 use derive_more::{Deref, DerefMut};
 use educe::Educe;
@@ -9,6 +11,7 @@ use educe::Educe;
 use slotmap_careful::{DenseSlotMap, Key};
 
 use tor_circmgr::isolation::Isolation;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Data structure indexed by multiple keys and an isolation
 ///
@@ -41,16 +44,23 @@ use tor_circmgr::isolation::Isolation;
 ///   K2, isol ---------------> | .............. |          | K2, isol, V  /  <vacant> |
 ///             linear search   |________________|          | ...             ....     |
 /// ```                                                     |__________________________|
+///
+/// ### Zeroization of `K1`
+///
+/// `K1` may be sensitive (for `Services` it is the onion service identity).
+/// Each `K1` held in the index is wiped, in place, when its entry is removed
+/// (by [`retain`](MultikeyIsolatedMap::retain)) and when the map is dropped.
+/// See [`ZeroizingKey`].
 #[derive(Debug, Educe)]
 #[educe(Default)]
 pub(crate) struct MultikeyIsolatedMap<I, K1, K2, V>
 where
     I: Key,
-    K1: Hash + Eq,
+    K1: Hash + Eq + Zeroize,
     K2: Eq,
 {
     /// The first stage index, mapping `K1` to `I`
-    index: HashMap<K1, Vec<I>>,
+    index: HashMap<ZeroizingKey<K1>, Vec<I>>,
 
     /// Actual table containing the entries, including `K2` and the isolation, and `V`
     ///
@@ -60,6 +70,54 @@ where
     /// each `Vec` element in `index` refers to an (occupied) entry in `table`, and
     /// each (occupied) entry in `table` is referenced precisely once from `index`.
     table: DenseSlotMap<I, Record<K2, V>>,
+}
+
+/// A `K1` as stored in the index of a [`MultikeyIsolatedMap`]: wiped when dropped
+///
+/// `HashMap` drops its keys *in place* in `retain`, `clear`, and when it is itself dropped,
+/// so with this wrapper the key bytes inside the table's allocation get overwritten.
+///
+/// **`HashMap::remove` (and `remove_entry`) are not in place**: they move the key
+/// out of its bucket with a bitwise copy and only drop (wipe) that copy,
+/// leaving the original bytes in the table.
+/// So `MultikeyIsolatedMap` must remove index entries only via `HashMap::retain`.
+//
+// Rehashing (when the index grows) copies keys into a new allocation and frees
+// the old one without wiping it.  We don't defend against that.
+struct ZeroizingKey<K: Zeroize>(Zeroizing<K>);
+
+impl<K: Zeroize> ZeroizingKey<K> {
+    /// Wrap `k`, taking ownership of it
+    fn new(k: K) -> Self {
+        ZeroizingKey(Zeroizing::new(k))
+    }
+}
+
+impl<K: Zeroize + Hash> Hash for ZeroizingKey<K> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Must be the same as K's hash, for the `Borrow<K>` impl to be correct
+        K::hash(&self.0, state);
+    }
+}
+
+impl<K: Zeroize + PartialEq> PartialEq for ZeroizingKey<K> {
+    fn eq(&self, other: &Self) -> bool {
+        K::eq(&self.0, &other.0)
+    }
+}
+
+impl<K: Zeroize + Eq> Eq for ZeroizingKey<K> {}
+
+impl<K: Zeroize> Borrow<K> for ZeroizingKey<K> {
+    fn borrow(&self) -> &K {
+        &self.0
+    }
+}
+
+impl<K: Zeroize + Debug> Debug for ZeroizingKey<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        K::fmt(&self.0, f)
+    }
 }
 
 /// Record within a `MultikeyIsolatedMap`
@@ -103,7 +161,7 @@ where
 impl<I, K1, K2, V> MultikeyIsolatedMap<I, K1, K2, V>
 where
     I: Key,
-    K1: Hash + Eq,
+    K1: Hash + Eq + Zeroize,
     K2: Eq,
 {
     /// Lookup, or insert, an entry
@@ -123,7 +181,7 @@ where
         K1: Clone,
         K2: Clone,
     {
-        let indices = self.index.entry(k1.clone()).or_default();
+        let indices = self.index.entry(ZeroizingKey::new(k1.clone())).or_default();
 
         match indices.iter().find_map(|&t_index| {
             // Deconstruct so that we can't accidentally fail to check some of the key fields
@@ -177,11 +235,15 @@ where
     /// Keep only entries that match a predicate
     ///
     /// Each entry is passed to `test`, and removed unless `test` returned `true`.
+    ///
+    /// A `K1` with no entries left is dropped from the index, and wiped.
     #[allow(dead_code)] // TODO HS remove
-    pub(crate) fn retain(&mut self, mut test: impl FnMut(&K1, &Record<K2, V>, I) -> bool) {
+    pub(crate) fn retain(&mut self, mut test: impl FnMut(&K1, &mut Record<K2, V>, I) -> bool) {
+        // NB: not `HashMap::remove`; see `ZeroizingKey`.
         self.index.retain(|k1, indices| {
+            let k1: &K1 = k1.borrow();
             indices.retain(|&t_index| {
-                let record = match self.table.get(t_index) {
+                let record = match self.table.get_mut(t_index) {
                     Some(record) => record,
                     None => return false, // shouldn't happen
                 };
@@ -193,6 +255,13 @@ where
             });
             !indices.is_empty()
         });
+    }
+
+    /// Is the map empty?  (Checks the consistency of index and table, too.)
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.check_or_panic();
+        self.index.is_empty()
     }
 
     /// Checks that the structure is consistent
@@ -247,6 +316,7 @@ mod test {
     #![allow(clippy::string_slice)] // See arti#2571
     //! <!-- @@ end test lint list maintained by maint/add_warning @@ -->
     use super::*;
+    use zeroize::Zeroize;
 
     slotmap_careful::new_key_type! {
         struct Idx;
@@ -284,5 +354,68 @@ mod test {
         m.retain(|_k1, rec, _ti| (rec.k2 % 2) == 1);
         dbg!(&m);
         m.check_or_panic();
+    }
+
+    /// A `K1` that records the address of every instance that gets zeroized
+    #[derive(Clone, Debug, Hash, PartialEq, Eq)]
+    struct WipeTracked(u32);
+
+    thread_local! {
+        static WIPED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(vec![]) };
+    }
+
+    impl Zeroize for WipeTracked {
+        fn zeroize(&mut self) {
+            WIPED.with(|w| w.borrow_mut().push(std::ptr::from_ref(self).addr()));
+            self.0.zeroize();
+        }
+    }
+
+    /// Address of the copy of `k1` stored in `m`'s index
+    fn stored_key_addr(m: &MultikeyIsolatedMap<Idx, WipeTracked, u16, String>, k1: u32) -> usize {
+        let stored: &WipeTracked = m
+            .index
+            .keys()
+            .map(|k| k.borrow())
+            .find(|k: &&WipeTracked| k.0 == k1)
+            .unwrap();
+        std::ptr::from_ref(stored).addr()
+    }
+
+    fn wiped() -> Vec<usize> {
+        WIPED.with(|w| w.borrow().clone())
+    }
+
+    #[test]
+    fn retain_wipes_removed_key_in_place() {
+        let mut m = MultikeyIsolatedMap::<Idx, WipeTracked, u16, String>::default();
+        m.index_or_insert_with(&WipeTracked(7), &1, mk_isol("a"), || "7".into());
+        m.index_or_insert_with(&WipeTracked(8), &1, mk_isol("a"), || "8".into());
+        let addr7 = stored_key_addr(&m, 7);
+        let addr8 = stored_key_addr(&m, 8);
+        WIPED.with(|w| w.borrow_mut().clear());
+
+        m.retain(|k1, _rec, _ti| k1.0 != 7);
+        m.check_or_panic();
+
+        // The bytes inside the map's own allocation must have been wiped,
+        // not merely some moved-out copy.
+        assert!(wiped().contains(&addr7), "removed key not wiped in place");
+        assert!(!wiped().contains(&addr8), "kept key wiped");
+        assert_eq!(stored_key_addr(&m, 8), addr8);
+        assert_eq!(m.index.len(), 1);
+        assert_eq!(m.table.len(), 1);
+    }
+
+    #[test]
+    fn drop_wipes_keys_in_place() {
+        let mut m = MultikeyIsolatedMap::<Idx, WipeTracked, u16, String>::default();
+        m.index_or_insert_with(&WipeTracked(7), &1, mk_isol("a"), || "7".into());
+        let addr7 = stored_key_addr(&m, 7);
+        WIPED.with(|w| w.borrow_mut().clear());
+
+        drop(m);
+
+        assert!(wiped().contains(&addr7), "key not wiped when map dropped");
     }
 }

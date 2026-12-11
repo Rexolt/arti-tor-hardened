@@ -221,6 +221,19 @@ impl<D: MockableConnectorData> ServiceState<D> {
             last_used: runtime.now(),
         }
     }
+
+    /// Is a connection task still running, which will store its outcome in this state?
+    ///
+    /// (A `Working` whose barrier has been released is stale: its task has finished.)
+    fn connection_task_running(&mut self) -> bool {
+        match self {
+            ServiceState::Working { barrier_recv, .. } => matches!(
+                barrier_recv.try_recv(),
+                Err(postage::stream::TryRecvError::Pending)
+            ),
+            ServiceState::Closed { .. } | ServiceState::Open { .. } | ServiceState::Dummy => false,
+        }
+    }
 }
 
 /// "Continuation" return type from `obtain_circuit_or_continuation_info`
@@ -411,7 +424,6 @@ fn obtain_circuit_or_continuation_info<D: MockableConnectorData>(
             let got = got.and_then(|circuit| {
                 let circuit_expiry_task = ServiceState::spawn_circuit_expiry_task(
                     &connector,
-                    hsid,
                     table_index,
                     last_used,
                     now,
@@ -536,7 +548,7 @@ impl<D: MockableConnectorData> Services<D> {
         };
 
         let mut got;
-        let table_index;
+        let mut table_index;
         {
             let mut guard = connector.services()?;
             let services = &mut *guard;
@@ -544,10 +556,12 @@ impl<D: MockableConnectorData> Services<D> {
             trace!("HS conn get_or_launch: {hs_id:?} {isolation:?} {secret_keys:?}");
             //trace!("HS conn services: {services:?}");
 
-            table_index =
-                services
-                    .records
-                    .index_or_insert_with(&hs_id, &secret_keys, isolation, blank_state);
+            table_index = services.records.index_or_insert_with(
+                &hs_id,
+                &secret_keys,
+                isolation.clone(),
+                blank_state,
+            );
 
             let guard = guard;
             got = obtain(table_index, guard);
@@ -577,10 +591,48 @@ impl<D: MockableConnectorData> Services<D> {
                 }
             }
 
-            let guard = connector.services()?;
+            let mut guard = connector.services()?;
+
+            if guard.records.by_index(table_index).is_none() {
+                // Our record was removed by `forget` after the connection task finished,
+                // but before we got to look at the outcome.  Start again from scratch.
+                table_index = guard.records.index_or_insert_with(
+                    &hs_id,
+                    &secret_keys,
+                    isolation.clone(),
+                    blank_state,
+                );
+            }
 
             got = obtain(table_index, guard);
         }
+    }
+
+    /// Forget everything we know about the service `hsid`
+    ///
+    /// See [`HsClientConnector::forget`].
+    pub(crate) fn forget(&mut self, hsid: &HsId) {
+        self.forget_where(|k1| k1 == hsid);
+    }
+
+    /// Forget everything we know about every service
+    ///
+    /// See [`HsClientConnector::forget_all`].
+    pub(crate) fn forget_all(&mut self) {
+        self.forget_where(|_| true);
+    }
+
+    /// Drop all records for services selected by `which`, except those with a connection
+    /// task still running
+    ///
+    /// A running task will store its result in its record, so we must leave that be.
+    /// (Its record can be forgotten once the task is done.)
+    ///
+    /// When the last record for a service goes, its `HsId` is wiped from the table:
+    /// see `isol_map::ZeroizingKey`.
+    fn forget_where(&mut self, mut which: impl FnMut(&HsId) -> bool) {
+        self.records
+            .retain(|hsid, record, _table_index| !which(hsid) || record.connection_task_running());
     }
 
     /// Perform housekeeping - delete data we aren't interested in any more
@@ -619,9 +671,11 @@ impl<D: MockableConnectorData> ServiceState<D> {
     //
     // As it happens, this function is always called with `last_used` equal to `now`,
     // but we pass separate arguments for clarity.
+    //
+    // This deliberately does not take the `HsId`: the task can live for
+    // `RETAIN_CIRCUIT_AFTER_LAST_USE`, and its copy could not be wiped.
     fn spawn_circuit_expiry_task(
         connector: &HsClientConnector<impl Runtime, D>,
-        hsid: HsId,
         table_index: TableIndex,
         last_used: Instant,
         now: Instant,
@@ -681,7 +735,7 @@ impl<D: MockableConnectorData> ServiceState<D> {
                                 last_used,
                                 circuit_expiry_task,
                             } => {
-                                debug!("HS connection expires: {hsid:?}");
+                                debug!("HS connection expires: {table_index:?}");
                                 drop(circuit);
                                 circuit_expiry_task.cancel();
                                 *state = ServiceState::Closed { data, last_used };
@@ -912,15 +966,17 @@ pub(crate) mod test {
             .unwrap();
         let netdir = Arc::new(netdir);
 
-        let hs_id = {
-            let mut hs_id = [0_u8; 32];
-            hs_id[0] = id;
-            hs_id.into()
-        };
+        let hs_id = mk_hsid(id);
         #[allow(clippy::redundant_closure)] // srsly, that would be worse
         let isolation = isolation.unwrap_or_default().into();
         Services::get_or_launch_connection(hsconn, &netdir, hs_id, isolation, secret_keys.clone())
             .await
+    }
+
+    fn mk_hsid(id: u8) -> HsId {
+        let mut hs_id = [0_u8; 32];
+        hs_id[0] = id;
+        hs_id.into()
     }
 
     #[derive(Default, Debug, Clone)]
@@ -1053,6 +1109,102 @@ pub(crate) mod test {
 
             let c_isol_2 = launch_one(&hsconn, 0, &keys, mk_isol("b")).await.unwrap();
             assert_ne!(c1, c_isol_2);
+        });
+    }
+
+    #[test]
+    #[traced_test]
+    fn forget() {
+        test_with_one_runtime!(|runtime| async {
+            let (hsconn, keys, _give_send) = mk_hsconn(runtime);
+
+            let c0 = launch_one(&hsconn, 0, &keys, None).await.unwrap();
+            let c1 = launch_one(&hsconn, 1, &keys, None).await.unwrap();
+
+            hsconn.forget(&mk_hsid(0)).unwrap();
+
+            // Service 0 starts again from nothing: new tunnel, fresh `Data`
+            let c0b = launch_one(&hsconn, 0, &keys, None).await.unwrap();
+            assert_ne!(c0, c0b);
+            assert_eq!(c0b.connect_called, 1);
+
+            // Service 1 is untouched
+            assert_eq!(c1, launch_one(&hsconn, 1, &keys, None).await.unwrap());
+        });
+    }
+
+    #[test]
+    #[traced_test]
+    fn forget_all() {
+        test_with_one_runtime!(|runtime| async {
+            let (hsconn, keys, _give_send) = mk_hsconn(runtime);
+
+            let c0 = launch_one(&hsconn, 0, &keys, None).await.unwrap();
+            let c1 = launch_one(&hsconn, 1, &keys, None).await.unwrap();
+
+            hsconn.forget_all().unwrap();
+            assert!(hsconn.services().unwrap().records.is_empty());
+
+            assert_ne!(c0, launch_one(&hsconn, 0, &keys, None).await.unwrap());
+            assert_ne!(c1, launch_one(&hsconn, 1, &keys, None).await.unwrap());
+        });
+    }
+
+    #[test]
+    #[traced_test]
+    fn forget_spares_connection_in_progress() {
+        test_with_one_runtime!(|runtime| async {
+            let (hsconn, keys, mut give_send) = mk_hsconn(runtime);
+
+            give_send.send(Pending).await.unwrap();
+            let c1f = launch_one(&hsconn, 0, &keys, None);
+            pin!(c1f);
+            for _ in 0..10 {
+                assert!(poll!(&mut c1f).is_pending());
+            }
+
+            // The connection task is running; it must still find its record when it finishes
+            hsconn.forget_all().unwrap();
+
+            give_send.send(Ready(Ok(()))).await.unwrap();
+            let c1 = c1f.await.unwrap();
+            assert_eq!(c1, launch_one(&hsconn, 0, &keys, None).await.unwrap());
+
+            // Now that it is finished, it can be forgotten
+            hsconn.forget_all().unwrap();
+            assert!(hsconn.services().unwrap().records.is_empty());
+        });
+    }
+
+    #[test]
+    #[traced_test]
+    fn forget_while_waiting() {
+        test_with_one_runtime!(|runtime| async {
+            let (hsconn, keys, mut give_send) = mk_hsconn(runtime);
+
+            give_send.send(Pending).await.unwrap();
+            let c1f = launch_one(&hsconn, 0, &keys, None);
+            pin!(c1f);
+            for _ in 0..10 {
+                assert!(poll!(&mut c1f).is_pending());
+            }
+            // c2f will wait for c1f's connection task
+            let c2f = launch_one(&hsconn, 0, &keys, None);
+            pin!(c2f);
+            for _ in 0..10 {
+                assert!(poll!(&mut c1f).is_pending());
+                assert!(poll!(&mut c2f).is_pending());
+            }
+
+            give_send.send(Ready(Ok(()))).await.unwrap();
+            let c1 = c1f.await.unwrap();
+
+            // The record c2f is waiting on goes away before c2f looks at it again
+            hsconn.forget_all().unwrap();
+
+            let c2 = c2f.await.unwrap();
+            assert_ne!(c1, c2);
+            assert_eq!(c2.connect_called, 1);
         });
     }
 }

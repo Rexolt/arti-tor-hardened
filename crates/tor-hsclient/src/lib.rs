@@ -193,6 +193,36 @@ impl<R: Runtime, D: MockableConnectorData> HsClientConnector<R, D> {
             .map_err(|_| internal!("HS connector poisoned"))
     }
 
+    /// Forget everything we have remembered about the onion service `hs_id`
+    ///
+    /// This drops our cached tunnel(s) to the service (for reuse by later connections),
+    /// its descriptor, and our introduction point history,
+    /// and wipes the service's identity from our table.
+    ///
+    /// Tunnels already returned by
+    /// [`get_or_launch_tunnel`](HsClientConnector::get_or_launch_tunnel)
+    /// are unaffected: they, and streams on them, keep working.
+    /// The next connection to the service will start from scratch
+    /// (fetching the descriptor, and so on).
+    ///
+    /// A connection attempt that is still in progress is not affected either;
+    /// its state can be forgotten by calling this again after it finishes.
+    ///
+    /// Use this to minimise how long the identity of a service you connected to
+    /// stays in this process's memory.
+    pub fn forget(&self, hs_id: &HsId) -> Result<(), Bug> {
+        self.services()?.forget(hs_id);
+        Ok(())
+    }
+
+    /// Forget everything we have remembered about all onion services
+    ///
+    /// Equivalent to calling [`forget`](HsClientConnector::forget) for every service.
+    pub fn forget_all(&self) -> Result<(), Bug> {
+        self.services()?.forget_all();
+        Ok(())
+    }
+
     /// Spawn a task which watches `prompt` and calls [`Services::run_housekeeping`]
     fn spawn_housekeeping_task(
         &self,
