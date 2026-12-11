@@ -28,6 +28,7 @@ use tor_proto::TargetHop;
 use tor_proto::client::circuit::handshake::hs_ntor::{self, HsNtorHkdfKeyGenerator};
 use tracing::{debug, instrument, trace, warn};
 use web_time_compat::{Duration, Instant, SystemTime};
+use zeroize::Zeroize as _;
 
 use retry_error::RetryError;
 use safelog::{DispRedacted, Sensitive};
@@ -440,6 +441,25 @@ impl<'c, R: Runtime, M: MocksForConnect<R>> Context<'c, R, M> {
         })
     }
 
+    /// Overwrite our copies of the service's identity, blinded identity, and subcredential
+    ///
+    /// Each of these identifies the service (the latter two, for this time period).
+    /// The `Context` lives inside the connection task's future, on the heap,
+    /// so without this they would stay in freed memory after the attempt.
+    fn wipe_service_identity(&mut self) {
+        self.hsid.0.zeroize();
+        self.hs_blind_id.zeroize();
+        self.subcredential.zeroize();
+    }
+}
+
+impl<'c, R: Runtime, M: MocksForConnect<R>> Drop for Context<'c, R, M> {
+    fn drop(&mut self) {
+        self.wipe_service_identity();
+    }
+}
+
+impl<'c, R: Runtime, M: MocksForConnect<R>> Context<'c, R, M> {
     /// Actually make a HS connection, updating our recorded state as necessary
     ///
     /// Called by the `connect` function in this module.
@@ -2166,6 +2186,36 @@ mod test {
         .expect("failed to build default testing netdir");
 
         Arc::new(netdir.unwrap_if_sufficient().unwrap())
+    }
+
+    #[tokio::test]
+    async fn context_wipes_service_identity() {
+        let netdir = build_test_netdir();
+        let runtime = TokioNativeTlsRuntime::current().unwrap();
+        let mocks = Mocks {
+            mglobal: Arc::new(Mutex::new(MocksGlobal::default())),
+            id: (),
+        };
+        let hsid: HsId = test_data::TEST_HSID_2.into();
+
+        let mut ctx = Context::new(
+            &runtime,
+            &mocks,
+            netdir,
+            Default::default(),
+            hsid,
+            HsClientSecretKeys::default(),
+            mocks.clone(),
+        )
+        .unwrap();
+        assert_ne!(ctx.hs_blind_id.as_ref(), &[0_u8; 32]);
+
+        // `Drop for Context` calls this
+        ctx.wipe_service_identity();
+
+        assert_eq!(ctx.hsid.0.as_ref(), &[0_u8; 32]);
+        assert_eq!(ctx.hs_blind_id.as_ref(), &[0_u8; 32]);
+        assert_eq!(ctx.subcredential.as_ref(), &[0_u8; 32]);
     }
 
     #[traced_test]

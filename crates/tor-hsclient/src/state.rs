@@ -24,6 +24,7 @@ use tor_netdir::NetDir;
 use tor_rtcompat::scheduler::{TaskHandle, TaskSchedule};
 use tor_rtcompat::{Runtime, SpawnExt as _};
 use web_time_compat::{Duration, Instant};
+use zeroize::Zeroizing;
 
 use crate::isol_map;
 use crate::{ConnError, HsClientConnector, HsClientSecretKeys};
@@ -400,7 +401,9 @@ fn obtain_circuit_or_continuation_info<D: MockableConnectorData>(
         let config = guard.config.clone();
         let netdir = netdir.clone();
         let secret_keys = secret_keys.clone();
-        let hsid = *hsid;
+        // This future lives (on the heap) for the whole connection attempt;
+        // wipe its copy of the service's identity when it is done.
+        let hsid = Zeroizing::new(*hsid);
         let connect_future = async move {
             let mut data = data;
 
@@ -408,7 +411,7 @@ fn obtain_circuit_or_continuation_info<D: MockableConnectorData>(
                 &connector,
                 netdir,
                 config,
-                hsid,
+                *hsid,
                 &mut data,
                 secret_keys,
             ))
