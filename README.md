@@ -19,6 +19,11 @@ last used. A typical program keeps one `TorClient` for its whole run, so the
 address stays in memory from the first connection until exit, whatever the
 application does with its own copies.
 
+The `arti-corpora` submodule (fuzzing corpora) points to a
+[GitHub mirror](https://github.com/Rexolt/arti-corpora) of the
+[upstream corpus repository](https://gitlab.torproject.org/tpo/core/arti-corpora),
+so that GitHub can link it.
+
 ### What changed
 
 * `tor-hscrypto`
