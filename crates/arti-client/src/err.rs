@@ -7,8 +7,6 @@ use std::sync::Arc;
 
 use futures::task::SpawnError;
 
-#[cfg(feature = "onion-service-client")]
-use safelog::DisplayRedacted as _;
 use safelog::Sensitive;
 use thiserror::Error;
 use tor_circmgr::TargetPorts;
@@ -189,10 +187,15 @@ enum ErrorDetail {
 
     /// Failed to obtain hidden service circuit
     #[cfg(feature = "onion-service-client")]
-    #[error("Failed to obtain hidden service circuit to {}", hsid.display_redacted())]
+    #[error("Failed to obtain hidden service circuit to {service}")]
     ObtainHsCircuit {
-        /// The service we were trying to connect to
-        hsid: HsId,
+        /// The service we were trying to connect to, redacted
+        ///
+        /// Redacted whatever the safe logging setting, and not the `HsId` itself:
+        /// errors get kept, logged and passed around, and should not take
+        /// the identity of the service with them.
+        /// Use [`ErrorDetail::obtain_hs_circuit`] to construct this variant.
+        service: String,
 
         /// What went wrong
         #[source]
@@ -595,6 +598,25 @@ impl Error {
     }
 }
 
+#[cfg(feature = "onion-service-client")]
+impl ErrorDetail {
+    /// Make an [`ErrorDetail::ObtainHsCircuit`], keeping only a redacted name for `hsid`
+    pub(crate) fn obtain_hs_circuit(cause: tor_hsclient::ConnError, hsid: &HsId) -> Self {
+        /// Displays an `HsId` redacted, regardless of the safe logging setting
+        struct AlwaysRedacted<'a>(&'a HsId);
+        impl Display for AlwaysRedacted<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                safelog::DisplayRedacted::fmt_redacted(self.0, f)
+            }
+        }
+
+        ErrorDetail::ObtainHsCircuit {
+            cause,
+            service: AlwaysRedacted(hsid).to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     // @@ begin test lint list maintained by maint/add_warning @@
@@ -612,6 +634,21 @@ mod test {
     #![allow(clippy::string_slice)] // See arti#2571
     //! <!-- @@ end test lint list maintained by maint/add_warning @@ -->
     use super::*;
+
+    /// The error must not reveal (or keep) the onion service's address,
+    /// even when safe logging is turned off.
+    #[test]
+    #[cfg(feature = "onion-service-client")]
+    fn obtain_hs_circuit_error_is_always_redacted() {
+        let b32 = "eweiibe6tdjsdprb4px6rqrzzcsi22m4koia44kc5pcjr7nec2rlxyad";
+        let hsid: HsId = format!("{b32}.onion").parse().unwrap();
+        let err = ErrorDetail::obtain_hs_circuit(tor_hsclient::ConnError::InvalidHsId, &hsid);
+
+        let shown = safelog::with_safe_logging_suppressed(|| err.to_string());
+        assert!(!shown.contains(b32), "{shown}");
+        assert!(shown.ends_with("yad.onion"), "{shown}");
+        assert!(!format!("{err:?}").contains(b32));
+    }
 
     /// This code makes sure that our errors implement all the traits we want.
     #[test]

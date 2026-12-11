@@ -45,6 +45,7 @@ use {
     },
     tor_keymgr::CTorClientKeystore,
     tor_netdir::DirEvent,
+    zeroize::Zeroizing,
 };
 #[cfg(feature = "onion-service-service")]
 use {tor_keymgr::CTorServiceKeystore, tor_persist::state_dir::StateDirectory};
@@ -1650,6 +1651,10 @@ impl<R: Runtime> TorClient<R> {
             } => {
                 use safelog::DisplayRedacted as _;
 
+                // This future can live for a while (bootstrap, keystore, connection);
+                // wipe its copy of the service's identity when it is done.
+                let hsid = Zeroizing::new(hsid);
+
                 let running = self
                     .client
                     .wait_for_bootstrap_running("connect to hidden service")
@@ -1660,7 +1665,7 @@ impl<R: Runtime> TorClient<R> {
                 let mut hs_client_secret_keys_builder = HsClientSecretKeysBuilder::default();
 
                 if let Some(keymgr) = &self.client.inert_client.keymgr {
-                    let desc_enc_key_spec = HsClientDescEncKeypairSpecifier::new(hsid);
+                    let desc_enc_key_spec = HsClientDescEncKeypairSpecifier::new(*hsid);
 
                     let ks_hsc_desc_enc =
                         keymgr.get::<HsClientDescEncKeypair>(&desc_enc_key_spec)?;
@@ -1682,12 +1687,12 @@ impl<R: Runtime> TorClient<R> {
                     .hsclient
                     .get_or_launch_tunnel(
                         &netdir,
-                        hsid,
+                        *hsid,
                         hs_client_secret_keys,
                         self.isolation(prefs),
                     )
                     .await
-                    .map_err(|cause| ErrorDetail::ObtainHsCircuit { cause, hsid })?;
+                    .map_err(|cause| ErrorDetail::obtain_hs_circuit(cause, &hsid))?;
                 // On connections to onion services, we have to suppress
                 // everything except the port from the BEGIN message.  We also
                 // disable optimistic data.
