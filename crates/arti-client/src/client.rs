@@ -40,7 +40,9 @@ use tor_rtcompat::{Runtime, SleepProviderExt};
 #[cfg(feature = "onion-service-client")]
 use {
     tor_hsclient::{HsClientConnector, HsClientDescEncKeypairSpecifier, HsClientSecretKeysBuilder},
-    tor_hscrypto::pk::{HsClientDescEncKey, HsClientDescEncKeypair, HsClientDescEncSecretKey},
+    tor_hscrypto::pk::{
+        HsClientDescEncKey, HsClientDescEncKeypair, HsClientDescEncSecretKey, HsId,
+    },
     tor_keymgr::CTorClientKeystore,
     tor_netdir::DirEvent,
 };
@@ -50,7 +52,7 @@ use {tor_keymgr::CTorServiceKeystore, tor_persist::state_dir::StateDirectory};
 #[cfg(all(feature = "onion-service-service", feature = "experimental-api"))]
 use tor_hsservice::HsIdKeypairSpecifier;
 #[cfg(all(feature = "onion-service-client", feature = "experimental-api"))]
-use {tor_hscrypto::pk::HsId, tor_hscrypto::pk::HsIdKeypair, tor_keymgr::KeystoreSelector};
+use {tor_hscrypto::pk::HsIdKeypair, tor_keymgr::KeystoreSelector};
 
 use tor_keymgr::{ArtiNativeKeystore, KeyMgr, KeyMgrBuilder, config::ArtiKeystoreKind};
 
@@ -1701,6 +1703,60 @@ impl<R: Runtime> TorClient<R> {
         Ok(stream?)
     }
 
+    /// Forget everything this client remembers about the onion service `hsid`.
+    ///
+    /// After a connection to an onion service, the client keeps the service's
+    /// identity, descriptor, and an open tunnel, so that later connections to it
+    /// are faster. That state lives as long as the `TorClient` (subject to expiry),
+    /// so the `.onion` address stays recoverable from this process's memory.
+    ///
+    /// This drops all of it, and wipes the service's identity from the client's tables.
+    /// Streams that are already open (and their tunnels) are not affected.
+    /// The next connection to the service starts from scratch: it fetches the
+    /// descriptor again, and builds a new tunnel.
+    ///
+    /// A connection attempt to the service that is still in progress is left alone;
+    /// call this again after it finishes. A simple way to use this is to call it
+    /// after every connection you make to an onion service, whether that
+    /// succeeded or failed.
+    ///
+    /// The state is shared with every `TorClient` handle derived from the same
+    /// client (eg via [`isolated_client`](TorClient::isolated_client)).
+    ///
+    /// If the client is not bootstrapped, there is nothing to forget,
+    /// and this returns `Ok`.
+    #[cfg(feature = "onion-service-client")]
+    pub fn forget_hs_client_state(&self, hsid: &HsId) -> crate::Result<()> {
+        self.with_hsclient(|hsclient| hsclient.forget(hsid))
+    }
+
+    /// Forget everything this client remembers about any onion service.
+    ///
+    /// Like [`forget_hs_client_state`](TorClient::forget_hs_client_state),
+    /// but for every service.
+    /// This is convenient when you don't have the service's [`HsId`] at hand.
+    #[cfg(feature = "onion-service-client")]
+    pub fn forget_all_hs_client_state(&self) -> crate::Result<()> {
+        self.with_hsclient(|hsclient| hsclient.forget_all())
+    }
+
+    /// Run `f` on our onion service client connector, if we have one.
+    ///
+    /// If we have never started running, we have no connector, and `f` isn't needed:
+    /// return `Ok`.
+    #[cfg(feature = "onion-service-client")]
+    fn with_hsclient(
+        &self,
+        f: impl FnOnce(&HsClientConnector<R>) -> StdResult<(), Bug>,
+    ) -> crate::Result<()> {
+        let running = match self.client.running_inner("forget onion service state") {
+            Ok(running) => running,
+            Err(ErrorDetail::BootstrapRequired { .. }) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        f(&running.hsclient).map_err(|bug| ErrorDetail::from(bug).into())
+    }
+
     /// Provides a new handle on this client, but with adjusted default preferences.
     ///
     /// Connections made with e.g. [`connect`](TorClient::connect) on the returned handle will use
@@ -2717,6 +2773,30 @@ mod test {
             let result = client.connect("example.com:80").await;
             assert!(result.is_err());
             assert_eq!(result.err().unwrap().kind(), ErrorKind::BootstrapRequired);
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "onion-service-client")]
+    fn forget_hs_client_state_unbootstrapped() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async {
+            let state_dir = tempfile::tempdir().unwrap();
+            let cache_dir = tempfile::tempdir().unwrap();
+            let cfg = TorClientConfigBuilder::from_directories(state_dir, cache_dir)
+                .build()
+                .unwrap();
+            let client = TorClient::with_runtime(rt)
+                .config(cfg)
+                .bootstrap_behavior(BootstrapBehavior::Manual)
+                .create_unbootstrapped()
+                .unwrap();
+            let hsid: tor_hscrypto::pk::HsId =
+                "eweiibe6tdjsdprb4px6rqrzzcsi22m4koia44kc5pcjr7nec2rlxyad.onion"
+                    .parse()
+                    .unwrap();
+            // We have never been running, so there is nothing to forget, and that's fine.
+            client.forget_hs_client_state(&hsid).unwrap();
+            client.forget_all_hs_client_state().unwrap();
         });
     }
 

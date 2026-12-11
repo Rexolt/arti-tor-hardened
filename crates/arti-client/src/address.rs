@@ -9,6 +9,7 @@ use std::str::FromStr;
 use thiserror::Error;
 use tor_basic_utils::StrExt;
 use tor_error::{ErrorKind, HasKind};
+use zeroize::Zeroizing;
 
 #[cfg(feature = "onion-service-client")]
 use tor_hscrypto::pk::{HSID_ONION_SUFFIX, HsId};
@@ -185,7 +186,9 @@ pub(crate) enum StreamInstructions {
         /// The target hidden service
         hsid: HsId,
         /// The hostname (used for subdomains, sent to the peer)
-        hostname: String,
+        ///
+        /// `Zeroizing`, like [`Host::Onion`].
+        hostname: Zeroizing<String>,
         /// Port
         port: u16,
     },
@@ -424,14 +427,18 @@ enum Host {
     ///
     /// We haven't validated that the base32 makes any kind of sense, yet.
     /// We do that when we try to connect.
-    Onion(String),
+    ///
+    /// This is `Zeroizing`: the name identifies the service,
+    /// so we wipe our copy rather than leave it in freed heap memory.
+    /// (As a side effect, its `Debug` output doesn't show the name.)
+    Onion(Zeroizing<String>),
 }
 
 impl FromStr for Host {
     type Err = TorAddrError;
     fn from_str(s: &str) -> Result<Host, TorAddrError> {
         if s.ends_with_ignore_ascii_case(".onion") && is_valid_hostname(s) {
-            Ok(Host::Onion(s.to_owned()))
+            Ok(Host::Onion(Zeroizing::new(s.to_owned())))
         } else if let Ok(ip_addr) = s.parse() {
             Ok(Host::Ip(ip_addr))
         } else if is_valid_hostname(s) {
@@ -547,7 +554,7 @@ impl std::fmt::Display for Host {
         match self {
             Host::Hostname(s) => Display::fmt(s, f),
             Host::Ip(ip) => Display::fmt(ip, f),
-            Host::Onion(onion) => Display::fmt(onion, f),
+            Host::Onion(onion) => Display::fmt(onion.as_str(), f),
         }
     }
 }
@@ -846,13 +853,35 @@ mod test {
                 got.unwrap(),
                 SI::Hs {
                     hsid: format!("{}.onion", b32).parse().unwrap(),
-                    hostname: onion,
+                    hostname: Zeroizing::new(onion),
                     port: 443,
                 }
             );
 
             #[cfg(not(feature = "onion-service-client"))]
             assert!(matches!(got, Err(ErrorDetail::OnionAddressNotSupported)));
+        }
+    }
+
+    #[test]
+    fn onion_names_are_zeroizing() {
+        let b32 = "eweiibe6tdjsdprb4px6rqrzzcsi22m4koia44kc5pcjr7nec2rlxyad";
+        let addr = TorAddr::from(format!("www.{b32}.onion:443")).unwrap();
+
+        let Host::Onion(name) = &addr.host else {
+            panic!("not parsed as Host::Onion")
+        };
+        let _: &Zeroizing<String> = name;
+
+        #[cfg(feature = "onion-service-client")]
+        {
+            let si = addr
+                .into_stream_instructions(&Default::default(), &mk_stream_prefs())
+                .unwrap();
+            let StreamInstructions::Hs { hostname, .. } = si else {
+                panic!("not an onion service stream")
+            };
+            let _: Zeroizing<String> = hostname;
         }
     }
 

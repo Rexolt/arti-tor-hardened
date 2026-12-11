@@ -387,6 +387,7 @@ dependencies = [
  "visibility",
  "void",
  "web-time-compat",
+ "zeroize",
 ]
 
 [[package]]
