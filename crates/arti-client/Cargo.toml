@@ -107,7 +107,7 @@ static-native-tls = ["tor-rtcompat/static", "native-tls", "__is_nonadditive"]
 
 accel-openssl = ["tor-llcrypto/with-openssl", "__is_nonadditive"]
 
-onion-service-client = ["tor-hsclient", "tor-hscrypto"]
+onion-service-client = ["tor-hsclient", "tor-hscrypto", "vanguards"]
 
 onion-service-cli-extra = ["tor-keymgr/onion-service-cli-extra", "__is_experimental"]
 onion-service-service = ["tor-hsservice", "tor-hscrypto", "tor-persist/state-dir", "keymgr"]

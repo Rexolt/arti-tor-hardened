@@ -879,6 +879,16 @@ mod test {
         assert_eq!(&dflt, &dflt2);
     }
 
+    /// Onion service clients must not end up without vanguards just because
+    /// the `vanguards` feature was not asked for separately.
+    #[test]
+    #[cfg(feature = "onion-service-client")]
+    fn onion_service_client_uses_vanguards() {
+        let cfg = TorClientConfig::default();
+        let vanguards: &tor_guardmgr::VanguardConfig = cfg.as_ref();
+        assert_eq!(vanguards.mode().to_string(), "lite");
+    }
+
     #[test]
     fn builder() {
         let sec = std::time::Duration::from_secs(1);
