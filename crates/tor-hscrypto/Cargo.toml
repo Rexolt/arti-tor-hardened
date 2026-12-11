@@ -18,7 +18,7 @@ memquota-memcost = [
     "tor-units/memquota-memcost",
     "tor-llcrypto/memquota-memcost",
 ]
-ope = ["cipher", "zeroize"]
+ope = ["cipher"]
 
 # Onion service proof of work schemes
 hs-pow-full = ["arrayvec", "blake2", "equix", "__is_experimental"]
@@ -69,7 +69,7 @@ tor-memquota = { version = "0.49.0", path = "../tor-memquota", default-features 
 tor-units = { path = "../tor-units", version = "0.49.0" }
 void = "1"
 web-time-compat = { path = "../web-time-compat", version = "0.3.0" }
-zeroize = { version = "1", optional = true }
+zeroize = "1"
 
 [dev-dependencies]
 hex-literal = "1.1"

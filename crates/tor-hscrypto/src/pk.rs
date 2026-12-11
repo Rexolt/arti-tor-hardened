@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 use derive_deftly::Deftly;
 use digest::Digest;
-use itertools::{Itertools, chain};
+use itertools::Itertools as _;
 use safelog::DisplayRedacted;
 use safelog::util::write_end_redacted;
 use subtle::ConstantTimeEq;
@@ -23,6 +23,7 @@ use tor_llcrypto::util::ct::CtByteArray;
 use tor_llcrypto::{
     derive_deftly_template_ConstantTimeEq, derive_deftly_template_PartialEqFromCtEq,
 };
+use zeroize::Zeroizing;
 
 use crate::macros::{define_bytes, define_pk_keypair};
 use crate::time::TimePeriod;
@@ -120,25 +121,44 @@ const HSID_ONION_VERSION: u8 = 0x03;
 /// The fixed string `.onion`
 pub const HSID_ONION_SUFFIX: &str = ".onion";
 
+/// Length of the binary form of a v3 `.onion` address: `PUBKEY | CHECKSUM | VERSION`
+const HSID_ONION_BINARY_LEN: usize = 32 + 2 + 1;
+
+/// Length of the base32 label of a v3 `.onion` address (`HSID_ONION_BINARY_LEN` bytes, unpadded)
+const HSID_ONION_B32_LEN: usize = 56;
+
+impl HsId {
+    /// Call `f` with this identity rendered as a `"${base32}.onion"` domain name.
+    ///
+    /// The name is built in a stack buffer which is wiped before returning,
+    /// so (unlike formatting into a `String`) this leaves no copy of the address on the heap.
+    fn with_onion_name<T>(&self, f: impl FnOnce(&str) -> T) -> T {
+        // rend-spec-v3 s.6 [ONIONADDRESS]
+        let mut binary = Zeroizing::new([0_u8; HSID_ONION_BINARY_LEN]);
+        binary[..32].copy_from_slice(self.0.as_ref());
+        binary[32..34].copy_from_slice(&self.onion_checksum());
+        binary[34] = HSID_ONION_VERSION;
+
+        let mut buf = Zeroizing::new([0_u8; HSID_ONION_B32_LEN + HSID_ONION_SUFFIX.len()]);
+        let (b32, suffix) = buf.split_at_mut(HSID_ONION_B32_LEN);
+        data_encoding::BASE32_NOPAD.encode_mut(&binary[..], b32);
+        b32.make_ascii_lowercase();
+        suffix.copy_from_slice(HSID_ONION_SUFFIX.as_bytes());
+
+        let name = std::str::from_utf8(&buf[..]).expect("base32 .onion name not ASCII?!");
+        f(name)
+    }
+}
+
 impl safelog::DisplayRedacted for HsId {
     fn fmt_unredacted(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
-        // rend-spec-v3 s.6 [ONIONADDRESS]
-        let checksum = self.onion_checksum();
-        let binary = chain!(self.0.as_ref(), &checksum, &[HSID_ONION_VERSION],)
-            .cloned()
-            .collect_vec();
-        let mut b32 = data_encoding::BASE32_NOPAD.encode(&binary);
-        b32.make_ascii_lowercase();
-        write!(f, "{}{}", b32, HSID_ONION_SUFFIX)
+        self.with_onion_name(|name| f.write_str(name))
     }
 
     // We here display some of the end.  We don't want to display the
     // *start* because vanity domains, which would perhaps suffer from
     // reduced deniability.
     fn fmt_redacted(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let unredacted = self.display_unredacted().to_string();
-        assert!(unredacted.ends_with(HSID_ONION_SUFFIX));
-
         // We show this part of the domain:
         //     e     n     l     5     s     i     d     .onion
         //   KKKKK KKKKK KCCCC CCCCC CCCCC CCVVV VVVVV
@@ -146,8 +166,7 @@ impl safelog::DisplayRedacted for HsId {
         // This contains 3 characters of base32, which is 15 bits.
         // 8 of those bits are the version, which is currently always 0x03.
         // So we are showing 7 bits derived from the site key.
-
-        write_end_redacted(f, &unredacted, 3 + HSID_ONION_SUFFIX.len(), "[…]")
+        self.with_onion_name(|name| write_end_redacted(f, name, 3 + HSID_ONION_SUFFIX.len(), "[…]"))
     }
 }
 
@@ -181,14 +200,17 @@ impl FromStr for HsId {
         // still probably less work than the SHA3 for the checksum.
         // However, we are going to use this function to *detect* and filter .onion
         // addresses, so it should have a fast path to reject them.
-        let mut s = s.to_owned();
+        //
+        // Both heap copies are `Zeroizing`: freed-but-unwiped copies of the address
+        // would otherwise linger in the heap.
+        let mut s = Zeroizing::new(s.to_owned());
         s.make_ascii_uppercase();
 
         // Ideally we'd have code here that would provide a clear error message if
         // we encounter an address with the wrong version.  But that is very complicated
         // because the encoding format does not make that at all convenient.
         // So instead our errors tell you what aspect of the parsing went wrong.
-        let binary = data_encoding::BASE32_NOPAD.decode(s.as_bytes())?;
+        let binary = Zeroizing::new(data_encoding::BASE32_NOPAD.decode(s.as_bytes())?);
         let mut binary = tor_bytes::Reader::from_slice(&binary);
 
         let pubkey: [u8; 32] = binary.extract()?;
@@ -866,6 +888,41 @@ mod test {
         });
 
         assert_eq!(format!("{}", hsid.display_redacted()), "[…]sid.onion");
+    }
+
+    #[test]
+    fn hsid_display_roundtrip() {
+        use rand::RngExt as _;
+        let mut rng = testing_rng();
+        for _ in 0..64 {
+            let hsid = HsId::from(rng.random::<[u8; 32]>());
+            let onion = hsid.display_unredacted().to_string();
+            assert_eq!(onion.len(), 56 + HSID_ONION_SUFFIX.len());
+            assert_eq!(onion.parse::<HsId>().unwrap(), hsid);
+            assert_eq!(
+                hsid.display_redacted().to_string(),
+                format!("[…]{}", &onion[53..]),
+            );
+        }
+    }
+
+    #[test]
+    fn define_bytes_types_zeroize() {
+        use zeroize::Zeroize as _;
+
+        let mut hsid: HsId = "25njqamcweflpvkl73j4szahhihoc4xt3ktcgjnpaingr5yhkenl5sid.onion"
+            .parse()
+            .unwrap();
+        hsid.zeroize();
+        assert_eq!(hsid.as_ref(), &[0_u8; 32]);
+
+        let mut blind = HsBlindId::from([0x42_u8; 32]);
+        blind.zeroize();
+        assert_eq!(blind.as_ref(), &[0_u8; 32]);
+
+        let mut subcred = crate::Subcredential::from([0x42_u8; 32]);
+        subcred.zeroize();
+        assert_eq!(subcred.as_ref(), &[0_u8; 32]);
     }
 
     #[test]

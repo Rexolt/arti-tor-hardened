@@ -137,6 +137,13 @@ macro_rules! define_bytes {
             Ok(())
         }
     }
+    // These types are `Copy`, so they cannot be `ZeroizeOnDrop`;
+    // but a container that owns one (eg `Zeroizing<_>`) can wipe it in place.
+    impl zeroize::Zeroize for $name {
+        fn zeroize(&mut self) {
+            self.0.zeroize();
+        }
+    }
 }
 }
 
