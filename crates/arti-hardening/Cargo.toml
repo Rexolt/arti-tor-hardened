@@ -1,0 +1,25 @@
+[package]
+name = "arti-hardening"
+version = "0.49.0"
+authors = ["Rexolt"]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Process-level memory hardening for programs embedding Arti: a zeroize-on-free allocator, and core dump protection"
+keywords = ["tor", "arti", "zeroize", "allocator", "security"]
+categories = ["memory-management", "os"]
+repository = "https://github.com/Rexolt/arti-tor-hardened"
+rust-version = "1.92"
+publish = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+full = []
+
+[dependencies]
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

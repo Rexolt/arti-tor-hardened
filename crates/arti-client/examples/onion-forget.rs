@@ -37,9 +37,18 @@
 //! then the address is expected to be found.
 //!
 //! No `tracing` subscriber is installed, so Arti's log messages are never formatted.
+//!
+//! It uses [`arti_hardening::ZeroizingAllocator`], as a hardened application should,
+//! so that freed memory does not keep copies either.
+//! It does *not* call `arti_hardening::harden_process`, which a real application
+//! should do: that would stop `gcore` (as the same user) from taking the dump.
 
 #[cfg(feature = "onion-service-client")]
 use tokio_crate as tokio;
+
+#[cfg(feature = "onion-service-client")]
+#[global_allocator]
+static GLOBAL: arti_hardening::ZeroizingAllocator = arti_hardening::ZeroizingAllocator::new();
 
 #[cfg(feature = "onion-service-client")]
 #[tokio::main]
