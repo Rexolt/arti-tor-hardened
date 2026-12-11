@@ -6,6 +6,115 @@ Arti is a project to produce an embeddable, production-quality implementation
 of the [Tor](https://www.torproject.org/) anonymity protocols in the
 [Rust](https://www.rust-lang.org/) programming language.
 
+## About this fork: keeping `.onion` addresses out of memory
+
+This repository is [upstream Arti](https://gitlab.torproject.org/tpo/core/arti)
+(0.49.0) with a few changes on top. They let an application that uses
+`arti-client` to connect to an onion service make sure that the service's
+address cannot be recovered from a memory dump of the running process.
+
+Upstream Arti keeps the identity (`HsId`) of every onion service it has
+connected to in its onion service client cache, until 48 hours after it was
+last used. A typical program keeps one `TorClient` for its whole run, so the
+address stays in memory from the first connection until exit, whatever the
+application does with its own copies.
+
+### What changed
+
+* `tor-hscrypto`
+  * `HsId`, `HsBlindId` and `Subcredential` implement `zeroize::Zeroize`.
+    They are still `Copy`.
+  * Formatting an `HsId` as a `.onion` name (redacted or not) works in a stack
+    buffer that is wiped afterwards. Before, it built heap strings that were
+    freed without being wiped. A test with a counting allocator checks that
+    formatting does not allocate.
+  * The temporary heap copies made by `HsId::from_str` are wiped.
+* `tor-hsclient`
+  * The client cache wipes each `HsId` in place when its entry is removed (by
+    housekeeping or by `forget`) and when the cache is dropped. Entries are
+    removed with `HashMap::retain` only: `HashMap::remove` moves the key out
+    and leaves the original bytes in the table.
+  * New `HsClientConnector::forget(&hsid)` and `forget_all()`: they drop the
+    cached tunnel, descriptor and introduction point history of one service,
+    or of all of them.
+  * The circuit expiry task no longer keeps a copy of the `HsId`.
+* `arti-client`
+  * New `TorClient::forget_hs_client_state(&hsid)` and
+    `TorClient::forget_all_hs_client_state()`, with the `onion-service-client`
+    feature.
+  * The `.onion` name inside a parsed `TorAddr` is held in a
+    `Zeroizing<String>`, so it is wiped rather than just freed. As a side
+    effect, the `Debug` output of such a `TorAddr` no longer shows the name.
+  * New example, [`onion-forget`](crates/arti-client/examples/onion-forget.rs),
+    for checking the result by hand.
+
+### Using it
+
+Call one of the new methods after every connection to an onion service,
+whether it succeeded or failed:
+
+```rust
+let stream = tor_client.connect((onion_address, 80)).await;
+tor_client.forget_all_hs_client_state()?;
+let stream = stream?;
+```
+
+* Streams that are already open keep working. Only the state kept for reuse
+  is dropped.
+* The next connection to the same service starts from scratch: it fetches the
+  descriptor again and builds a new tunnel, so reconnecting takes longer.
+* A connection attempt that is still in progress is left alone, because it
+  stores its result in the cache when it finishes. Calling `forget` after each
+  of your own connections takes care of it.
+* On a client that has never been bootstrapped, these methods do nothing and
+  return `Ok`.
+
+### Checking it
+
+The `onion-forget` example connects to an onion service, forgets it, and then
+waits with the stream open, so that you can take a memory dump. It reads the
+address from a file, because command line arguments and environment variables
+stay in process memory until exit.
+
+```
+printf '%s' 'youronionaddress.onion' > addr.txt
+cargo run --release -p arti-client --features onion-service-client \
+    --example onion-forget -- addr.txt 80
+# When it prints "ready", from another terminal:
+gcore -o dump <PID>
+grep -a -i -c '<base32 part of the address>' dump.<PID>    # expect 0
+```
+
+Run it again with a third argument, `keep`, to skip the forget step. Then the
+address is expected to show up in the dump.
+
+### Known limits
+
+These changes remove the long-lived copies. They do not make the address
+impossible to find:
+
+* While a connection is being made (descriptor download, introduction,
+  rendezvous), the address is necessarily in memory.
+* `HsId` is `Copy`, and its copies on the stack and in registers are not
+  wiped. Neither are the copies left behind when the cache's hash table grows
+  and moves to a new allocation.
+* If a keystore is enabled (the `keymgr` feature, which is part of `full`),
+  every connection to an onion service builds key file paths that contain the
+  address, and frees them without wiping. If you do not use restricted
+  discovery keys, set `enabled = false` in `[storage.keystore]`.
+* `ErrorDetail::ObtainHsCircuit` carries the `HsId`, so keeping such errors
+  around keeps the address.
+* Logging: do not install a `tracing` subscriber at `debug` or `trace` level
+  for Arti, and never call `safelog::disable_safe_logging`. The `Display`
+  output of a `TorAddr` shows the full address.
+* Copies held by the application itself are out of scope: a string literal in
+  the binary, command line arguments, environment variables, or an HTTP `Host`
+  header or TLS SNI sent over the stream.
+* Nothing here stops a dump from being taken. On Linux,
+  `prctl(PR_SET_DUMPABLE, 0)` blocks same-user debuggers and core dumps, and a
+  global allocator that zeroes memory on free removes most freed copies at
+  once. See also [`doc/dev/ZeroizeStrategy.md`](doc/dev/ZeroizeStrategy.md).
+
 ## Links:
 
 This is the README for the Arti project as a whole.
