@@ -268,13 +268,23 @@ impl StorageConfig {
         expand_dir!(self, cache_dir, path_resolver)
     }
     /// Return the keystore config
+    ///
+    /// Without this crate's `keymgr` feature, the keystore is always disabled.
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn keystore(&self) -> ArtiKeystoreConfig {
         cfg_if::cfg_if! {
             if #[cfg(feature="keymgr")] {
                 self.keystore.clone()
             } else {
-                Default::default()
+                // Not `Default::default()`: its `enabled = auto` follows
+                // `tor-keymgr/keymgr`, which other crates (e.g. `tor-chanmgr`)
+                // always turn on. That would give us a keystore that cannot be
+                // configured or turned off, and that builds key paths containing
+                // the onion address on every connection.
+                ArtiKeystoreConfigBuilder::default()
+                    .enabled(BoolOrAuto::Explicit(false))
+                    .build()
+                    .expect("Could not build a disabled `ArtiKeystoreConfig`")
             }
         }
     }
@@ -887,6 +897,31 @@ mod test {
         let cfg = TorClientConfig::default();
         let vanguards: &tor_guardmgr::VanguardConfig = cfg.as_ref();
         assert_eq!(vanguards.mode().to_string(), "lite");
+    }
+
+    /// Without this crate's `keymgr` feature there must be no keystore, even
+    /// though other crates (e.g. `tor-chanmgr`) turn on `tor-keymgr/keymgr`.
+    /// An enabled keystore builds key paths containing the onion address on
+    /// every connection.
+    #[test]
+    #[cfg(not(feature = "keymgr"))]
+    fn keystore_disabled_without_keymgr() {
+        let cfg = TorClientConfig::default();
+        assert!(!cfg.keystore().is_enabled());
+        assert!(cfg.keystore().primary_kind().is_none());
+    }
+
+    /// With `keymgr`, the keystore is on by default and can be turned off.
+    #[test]
+    #[cfg(feature = "keymgr")]
+    fn keystore_can_be_disabled_with_keymgr() {
+        assert!(TorClientConfig::default().keystore().is_enabled());
+
+        let mut b = TorClientConfigBuilder::default();
+        b.storage().keystore().enabled(BoolOrAuto::Explicit(false));
+        let cfg = b.build().unwrap();
+        assert!(!cfg.keystore().is_enabled());
+        assert!(cfg.keystore().primary_kind().is_none());
     }
 
     #[test]
