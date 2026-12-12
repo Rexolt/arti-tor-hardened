@@ -60,6 +60,13 @@ so that GitHub can link it.
     circuits, which makes guard discovery attacks easier. Now the default is
     "lite" vanguards; set `mode = "full"` in `[vanguards]` for stronger
     protection.
+  * Without its `keymgr` feature, `arti-client` uses no keystore. Upstream,
+    `tor-chanmgr` always enables `tor-keymgr/keymgr`, so a client built
+    without `keymgr` still opened a keystore in `<state_dir>/keystore`. It
+    could neither configure that keystore nor turn it off, and every
+    connection to an onion service built key file paths containing the
+    address. Restricted discovery (client authorization) keys now need the
+    `keymgr` feature, which `full` includes.
   * New example, [`onion-forget`](crates/arti-client/examples/onion-forget.rs),
     for checking the result by hand.
 * [`arti-hardening`](crates/arti-hardening) (new crate), for the parts that
@@ -140,11 +147,14 @@ impossible to find:
 * `HsId` is `Copy`, and its copies on the stack and in registers are not
   wiped. Without `ZeroizingAllocator`, neither are the copies left behind when
   the cache's hash table grows and moves to a new allocation.
-* If a keystore is enabled (the `keymgr` feature, which is part of `full`),
-  every connection to an onion service builds key file paths that contain the
-  address. Only `ZeroizingAllocator` wipes them when they are freed. If you do
-  not use restricted discovery keys, set `enabled = false` in
-  `[storage.keystore]`.
+* With the `keymgr` feature (part of `full`), the keystore is on by default,
+  and every connection to an onion service builds key file paths that contain
+  the address. Only `ZeroizingAllocator` wipes them when they are freed. If
+  you do not use restricted discovery keys, turn the keystore off with
+  `enabled = false` in `[storage.keystore]`, or in code with
+  `builder.storage().keystore().enabled(BoolOrAuto::Explicit(false))`. Check
+  that no other crate in your dependency tree turns on `arti-client/keymgr`:
+  `cargo tree -e features -i arti-client | grep '"keymgr"'`.
 * Logging: do not install a `tracing` subscriber at `debug` or `trace` level
   for Arti, and never call `safelog::disable_safe_logging`. The `Display`
   output of a `TorAddr` shows the full address.
