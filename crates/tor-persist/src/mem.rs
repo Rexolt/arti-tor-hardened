@@ -1,33 +1,74 @@
-//! Testing-only StateMgr that stores values in a hash table.
+//! StateMgr that keeps its values in memory, and never touches the disk.
 
 use crate::err::{Action, ErrorSource, Resource};
 use crate::{Error, LockStatus, Result, StateMgr};
+use futures::FutureExt as _;
+use oneshot_fused_workaround as oneshot;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// A state manager for testing support, that allows simulating persistence
-/// without having to store anything to disk.
+/// A state manager that keeps everything in memory.
 ///
-/// Only available when this crate is built with the `testing` feature.
-#[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
+/// Nothing is ever read from or written to the disk:
+/// the stored values are lost when the last reference to them is dropped.
+///
+/// # Sharing and locking
+///
+/// Clones of a `MemStateMgr` share their values _and_ their lock,
+/// like clones of an [`FsStateMgr`](crate::FsStateMgr) do.
+///
+/// Every call to [`MemStateMgr::new`] makes a new, empty storage,
+/// which no other `MemStateMgr` can see or lock.
+/// To get a second manager that competes for the lock on the same storage
+/// (as another process would, for files on disk),
+/// use [`MemStateMgr::new_manager`].
+///
+/// As with every [`StateMgr`], you need to call [`try_lock`](StateMgr::try_lock)
+/// before you can store anything.
+///
+/// # Limitations
+///
+/// Values are kept as JSON documents, so this manager only accepts objects
+/// that can be serialized as JSON.
+/// They are not wiped from memory when they are replaced or dropped.
 #[derive(Clone, Debug)]
-pub struct TestingStateMgr {
+pub struct MemStateMgr {
     /// Inner reference-counted storage.
-    inner: Arc<Mutex<TestingStateMgrInner>>,
+    inner: Arc<Mutex<MemStateMgrInner>>,
 }
 
-/// The inner state of a TestingStateMgr.
+/// The inner state of a MemStateMgr.
 #[derive(Debug)]
-struct TestingStateMgrInner {
+struct MemStateMgrInner {
     /// True if this manager, and all references to it, hold the lock on
     /// the storage.
     lock_held: bool,
     /// The underlying shared storage object.
-    storage: Arc<Mutex<TestingStateMgrStorage>>,
+    storage: Arc<Mutex<MemStateMgrStorage>>,
+    /// A oneshot sender that is used to alert other tasks when this manager is
+    /// finally dropped.
+    ///
+    /// It is a sender for Void because we never actually want to send anything here;
+    /// we only want to generate canceled events.
+    #[allow(dead_code)] // the only purpose of this field is to be dropped.
+    dropped_tx: oneshot::Sender<void::Void>,
+    /// Cloneable handle which resolves when this manager is dropped.
+    dropped_rx: futures::future::Shared<oneshot::Receiver<void::Void>>,
 }
 
-impl TestingStateMgrInner {
+impl MemStateMgrInner {
+    /// Construct a new unlocked `MemStateMgrInner`, using `storage`.
+    fn new(storage: Arc<Mutex<MemStateMgrStorage>>) -> Self {
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        MemStateMgrInner {
+            lock_held: false,
+            storage,
+            dropped_tx,
+            dropped_rx: dropped_rx.shared(),
+        }
+    }
+
     /// Release the lock, if we hold it. Otherwise, do nothing.
     fn unlock(&mut self) {
         if self.lock_held {
@@ -38,55 +79,65 @@ impl TestingStateMgrInner {
     }
 }
 
-/// Implementation type for [`TestingStateMgr`]: represents an underlying
-/// storage system that can be shared by multiple TestingStateMgr instances
+/// Implementation type for [`MemStateMgr`]: represents an underlying
+/// storage system that can be shared by multiple MemStateMgr instances
 /// at a time, only one of which can hold the lock.
+//
+// Note on poisoning: we never run code from outside this module
+// (such as `Serialize` implementations) with either of our mutexes held.
+// Nothing that we do run there can panic, so neither mutex can get poisoned.
 #[derive(Debug)]
-struct TestingStateMgrStorage {
+struct MemStateMgrStorage {
     /// True if nobody currently holds the lock for this storage.
     lock_available: bool,
     /// Map from key to JSON-encoded values.
     ///
-    /// We serialize our values here for convenience (so that we don't
-    /// have to use `Any`) and to try to detect any
-    /// serialization-related bugs.
+    /// We serialize our values so that we don't have to use `Any`,
+    /// and so that they behave in the same way as values stored on disk.
     entries: HashMap<String, String>,
 }
 
-impl Default for TestingStateMgr {
+impl Default for MemStateMgr {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TestingStateMgr {
-    /// Create a new empty unlocked [`TestingStateMgr`].
+impl MemStateMgr {
+    /// Create a new empty unlocked [`MemStateMgr`].
     pub fn new() -> Self {
-        let storage = TestingStateMgrStorage {
+        let storage = MemStateMgrStorage {
             lock_available: true,
             entries: HashMap::new(),
         };
-        let inner = TestingStateMgrInner {
-            lock_held: false,
-            storage: Arc::new(Mutex::new(storage)),
-        };
-        TestingStateMgr {
-            inner: Arc::new(Mutex::new(inner)),
-        }
+        Self::from_storage(Arc::new(Mutex::new(storage)))
     }
 
-    /// Create a new unlocked [`TestingStateMgr`] that shares the same
+    /// Create a new unlocked [`MemStateMgr`] that shares the same
     /// underlying storage with this one.
     #[must_use]
     pub fn new_manager(&self) -> Self {
-        let inner = self.inner.lock().expect("Lock poisoned.");
-        let new_inner = TestingStateMgrInner {
-            lock_held: false,
-            storage: Arc::clone(&inner.storage),
-        };
-        TestingStateMgr {
-            inner: Arc::new(Mutex::new(new_inner)),
+        let inner = self.inner.lock().expect("Lock poisoned");
+        Self::from_storage(Arc::clone(&inner.storage))
+    }
+
+    /// Create a new unlocked [`MemStateMgr`] that uses `storage`.
+    fn from_storage(storage: Arc<Mutex<MemStateMgrStorage>>) -> Self {
+        MemStateMgr {
+            inner: Arc::new(Mutex::new(MemStateMgrInner::new(storage))),
         }
+    }
+
+    /// Return a future which resolves when this manager, and all of its clones,
+    /// have been dropped.
+    ///
+    /// This is the counterpart of
+    /// [`FsStateMgr::wait_for_unlock`](crate::FsStateMgr::wait_for_unlock).
+    pub fn wait_for_unlock(
+        &self,
+    ) -> impl futures::Future<Output = ()> + Send + Sync + 'static + use<> {
+        let inner = self.inner.lock().expect("Lock poisoned");
+        inner.dropped_rx.clone().map(|_| ())
     }
 
     /// Return an error Resource corresponding to a given `key`.
@@ -97,29 +148,32 @@ impl TestingStateMgr {
     }
 }
 
-impl StateMgr for TestingStateMgr {
+impl StateMgr for MemStateMgr {
     fn load<D>(&self, key: &str) -> Result<Option<D>>
     where
         D: DeserializeOwned,
     {
-        let inner = self.inner.lock().expect("Lock poisoned.");
-        let storage = inner.storage.lock().expect("Lock poisoned.");
-        let content = storage.entries.get(key);
-        match content {
-            Some(value) => {
-                Ok(Some(serde_json::from_str(value).map_err(|e| {
-                    Error::new(e, Action::Loading, self.err_resource(key))
-                })?))
-            }
-            None => Ok(None),
-        }
+        // Copy the value, so that we don't hold our locks while deserializing it.
+        let value = {
+            let inner = self.inner.lock().expect("Lock poisoned");
+            let storage = inner.storage.lock().expect("Lock poisoned");
+            storage.entries.get(key).cloned()
+        };
+        value
+            .map(|value| serde_json::from_str(&value))
+            .transpose()
+            .map_err(|e| Error::new(e, Action::Loading, self.err_resource(key)))
     }
 
     fn store<S>(&self, key: &str, val: &S) -> Result<()>
     where
         S: Serialize,
     {
-        let inner = self.inner.lock().expect("Lock poisoned.");
+        // Do this first, so that we don't hold our locks while serializing.
+        let val = serde_json::to_string(val)
+            .map_err(|e| Error::new(e, Action::Storing, self.err_resource(key)))?;
+
+        let inner = self.inner.lock().expect("Lock poisoned");
         if !inner.lock_held {
             return Err(Error::new(
                 ErrorSource::NoLock,
@@ -127,23 +181,19 @@ impl StateMgr for TestingStateMgr {
                 Resource::Manager,
             ));
         }
-        let mut storage = inner.storage.lock().expect("Lock poisoned.");
-
-        let val = serde_json::to_string_pretty(val)
-            .map_err(|e| Error::new(e, Action::Storing, self.err_resource(key)))?;
-
+        let mut storage = inner.storage.lock().expect("Lock poisoned");
         storage.entries.insert(key.to_string(), val);
         Ok(())
     }
 
     fn can_store(&self) -> bool {
-        let inner = self.inner.lock().expect("Lock poisoned.");
+        let inner = self.inner.lock().expect("Lock poisoned");
 
         inner.lock_held
     }
 
     fn try_lock(&self) -> Result<LockStatus> {
-        let mut inner = self.inner.lock().expect("Lock poisoned.");
+        let mut inner = self.inner.lock().expect("Lock poisoned");
         if inner.lock_held {
             return Ok(LockStatus::AlreadyHeld);
         }
@@ -160,13 +210,13 @@ impl StateMgr for TestingStateMgr {
     }
 
     fn unlock(&self) -> Result<()> {
-        let mut inner = self.inner.lock().expect("Lock poisoned.");
+        let mut inner = self.inner.lock().expect("Lock poisoned");
         inner.unlock();
         Ok(())
     }
 }
 
-impl Drop for TestingStateMgrInner {
+impl Drop for MemStateMgrInner {
     fn drop(&mut self) {
         self.unlock();
     }
@@ -213,7 +263,7 @@ mod test {
 
     #[test]
     fn basic_tests() {
-        let mgr = TestingStateMgr::new();
+        let mgr = MemStateMgr::new();
         let v1 = Ex1 { v1: 8, v2: 99 };
         let s1 = Ex2 {
             s1: "Hello".into(),
@@ -245,7 +295,7 @@ mod test {
 
     #[test]
     fn lock_blocking() {
-        let mgr = TestingStateMgr::new();
+        let mgr = MemStateMgr::new();
 
         assert!(!mgr.can_store());
 
@@ -265,9 +315,84 @@ mod test {
     }
 
     #[test]
+    fn clones_share_lock_and_entries() {
+        let mgr = MemStateMgr::new();
+        let clone = mgr.clone();
+        let v1 = Ex1 { v1: 8, v2: 99 };
+
+        assert_eq!(mgr.try_lock().unwrap(), LockStatus::NewlyAcquired);
+        assert!(clone.can_store());
+        clone.store("item1", &v1).unwrap();
+        assert_eq!(mgr.load::<Ex1>("item1").unwrap(), Some(v1));
+
+        // Dropping a clone doesn't release the lock; an explicit unlock does, for all clones.
+        drop(clone);
+        assert!(mgr.can_store());
+        let clone = mgr.clone();
+        mgr.unlock().unwrap();
+        assert!(!clone.can_store());
+    }
+
+    #[test]
+    fn separate_managers_share_nothing() {
+        let mgr1 = MemStateMgr::new();
+        let mgr2 = MemStateMgr::new();
+        let v1 = Ex1 { v1: 8, v2: 99 };
+
+        // Neither one keeps the other from getting its lock.
+        assert_eq!(mgr1.try_lock().unwrap(), LockStatus::NewlyAcquired);
+        assert_eq!(mgr2.try_lock().unwrap(), LockStatus::NewlyAcquired);
+
+        mgr1.store("item1", &v1).unwrap();
+        assert_eq!(mgr2.load::<Ex1>("item1").unwrap(), None);
+    }
+
+    /// A panic in somebody's `Serialize` implementation must not make the
+    /// state manager unusable for everybody else.
+    #[test]
+    fn panicking_serialize_does_not_poison() {
+        struct Explosive;
+        impl Serialize for Explosive {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                panic!("boom")
+            }
+        }
+
+        let mgr = MemStateMgr::new();
+        assert!(mgr.try_lock().unwrap().held());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = mgr.store("item1", &Explosive);
+        }));
+        assert!(result.is_err());
+
+        let v1 = Ex1 { v1: 8, v2: 99 };
+        mgr.store("item1", &v1).unwrap();
+        assert_eq!(mgr.load::<Ex1>("item1").unwrap(), Some(v1));
+    }
+
+    #[test]
+    fn wait_for_unlock() {
+        use futures::FutureExt as _;
+
+        let mgr = MemStateMgr::new();
+        let clone = mgr.clone();
+        let mut wait = Box::pin(mgr.wait_for_unlock());
+
+        // As with FsStateMgr, this waits for the last reference to go away.
+        assert!(wait.as_mut().now_or_never().is_none());
+        drop(mgr);
+        assert!(wait.as_mut().now_or_never().is_none());
+        drop(clone);
+        assert!(wait.as_mut().now_or_never().is_some());
+    }
+
+    #[test]
     fn typesafe_handles() {
         use crate::DynStorageHandle;
-        let mgr = TestingStateMgr::new();
+        let mgr = MemStateMgr::new();
 
         let h1: DynStorageHandle<Ex1> = mgr.clone().create_handle("foo");
         let h2: DynStorageHandle<Ex2> = mgr.clone().create_handle("bar");

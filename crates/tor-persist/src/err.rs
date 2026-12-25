@@ -30,11 +30,10 @@ pub(crate) enum Resource {
         /// The path within the checked directory to the file.
         file: std::path::PathBuf,
     },
-    /// Testing-only: a scratch-item in a memory-backed store.
-    #[cfg(feature = "testing")]
+    /// An item in a memory-backed store.
     #[display("{} in memory-backed store", key)]
     Temporary {
-        /// The key for the scratch item
+        /// The key for the item
         key: String,
     },
     /// An instance state directory

@@ -58,9 +58,8 @@ mod fs_mistrust_error_ext;
 mod handle;
 pub mod hsnickname;
 mod load_store;
+mod mem;
 pub mod slug;
-#[cfg(feature = "testing")]
-mod testing;
 
 #[cfg(feature = "state-dir")]
 pub mod state_dir;
@@ -76,9 +75,13 @@ pub use err::{Error, ErrorSource};
 pub use fs::FsStateMgr;
 pub use fs_mistrust_error_ext::FsMistrustErrorExt;
 pub use handle::{DynStorageHandle, StorageHandle};
+pub use mem::MemStateMgr;
 pub use serde_json::Value as JsonValue;
+
+/// The name under which [`MemStateMgr`] used to be available, for testing only.
 #[cfg(feature = "testing")]
-pub use testing::TestingStateMgr;
+#[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
+pub use mem::MemStateMgr as TestingStateMgr;
 
 /// An object that can manage persistent state.
 ///
