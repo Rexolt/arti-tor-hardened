@@ -3247,7 +3247,7 @@ mod test {
         tor_rtcompat::test_with_one_runtime!(|rt| async move {
             let dir = tempfile::tempdir().unwrap();
             let client = unbootstrapped(&rt, &in_memory_config(&dir)).unwrap();
-            let mut stopped = Box::pin(client.wait_for_stop());
+            let mut stopped = std::pin::pin!(client.wait_for_stop());
             assert!(stopped.as_mut().now_or_never().is_none());
             drop(client);
             assert!(stopped.as_mut().now_or_never().is_some());

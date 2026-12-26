@@ -379,7 +379,7 @@ mod test {
 
         let mgr = MemStateMgr::new();
         let clone = mgr.clone();
-        let mut wait = Box::pin(mgr.wait_for_unlock());
+        let mut wait = std::pin::pin!(mgr.wait_for_unlock());
 
         // As with FsStateMgr, this waits for the last reference to go away.
         assert!(wait.as_mut().now_or_never().is_none());
