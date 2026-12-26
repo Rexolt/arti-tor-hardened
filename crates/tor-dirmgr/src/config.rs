@@ -48,6 +48,16 @@ pub struct DirMgrConfig {
     /// Cannot be changed on a running Arti client.
     pub cache_dir: PathBuf,
 
+    /// Keep the directory cache in memory instead of on disk.
+    ///
+    /// When true, `cache_dir` and `cache_trust` are ignored, and no database, blob,
+    /// or lock files are read or created.
+    /// The cache starts out empty, and is lost when the last
+    /// [`DirMgrStore`](crate::DirMgrStore) handle to it is dropped.
+    ///
+    /// Cannot be changed on a running Arti client.
+    pub in_memory: bool,
+
     /// Rules for whether to trust the permissions on the cache_path.
     pub cache_trust: fs_mistrust::Mistrust,
 
@@ -92,7 +102,14 @@ impl DirMgrConfig {
     ///
     /// Note that each time this is called, a new store object will be
     /// created: you probably only want to call this once.
+    ///
+    /// If the store is in memory, `readonly` has no effect:
+    /// the new store is empty and nobody else can use it,
+    /// so there would be no point in making it read-only.
     pub(crate) fn open_store(&self, readonly: bool) -> Result<DynStore> {
+        if self.in_memory {
+            return Ok(Box::new(crate::storage::SqliteStore::from_memory()?));
+        }
         Ok(Box::new(
             crate::storage::SqliteStore::from_path_and_mistrust(
                 &self.cache_dir,
@@ -120,6 +137,7 @@ impl DirMgrConfig {
         // NOTE: keep this in sync with the behaviour of `DirMgr::reconfigure`
         DirMgrConfig {
             cache_dir: self.cache_dir.clone(),
+            in_memory: self.in_memory,
             cache_trust: self.cache_trust.clone(),
             network: new_config.network.clone(),
             schedule: new_config.schedule.clone(),

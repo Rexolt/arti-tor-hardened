@@ -1,6 +1,7 @@
 //! Methods for storing and loading directory information from disk.
 //!
 //! We have code implemented for a flexible storage format based on sqlite.
+//! It can also keep everything in memory, and not use the disk at all.
 
 // (There was once a read-only format based on the C tor implementation's
 // storage: Search the git history for tor-dirmgr/src/storage/legacy.rs
@@ -23,9 +24,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Result as IoResult;
 use std::str::Utf8Error;
+use std::sync::Arc;
 use std::time::SystemTime;
 use time::Duration;
 
+mod blob_store;
 pub(crate) mod sqlite;
 
 pub(crate) use sqlite::SqliteStore;
@@ -83,6 +86,13 @@ pub(crate) enum InputString {
         /// Whether the bytes have been validated previously as UTF-8
         validated: RefCell<bool>,
     },
+    /// A set of unvalidated bytes, shared with an in-memory cache.
+    SharedBytes {
+        /// The underlying bytes
+        bytes: Arc<[u8]>,
+        /// Whether the bytes have been validated previously as UTF-8
+        validated: RefCell<bool>,
+    },
     #[cfg(feature = "mmap")]
     /// A set of memory-mapped bytes (not yet validated as UTF-8).
     MappedBytes {
@@ -116,6 +126,15 @@ impl InputString {
                     Ok(result)
                 }
             }
+            InputString::SharedBytes { bytes, validated } => {
+                if *validated.borrow() {
+                    unsafe { Ok(std::str::from_utf8_unchecked(&bytes[..])) }
+                } else {
+                    let result = std::str::from_utf8(&bytes[..])?;
+                    validated.replace(true);
+                    Ok(result)
+                }
+            }
             #[cfg(feature = "mmap")]
             InputString::MappedBytes { bytes, validated } => {
                 if *validated.borrow() {
@@ -126,6 +145,14 @@ impl InputString {
                     Ok(result)
                 }
             }
+        }
+    }
+    /// Create an [`InputString`] from bytes that somebody else may be using too,
+    /// without copying them.
+    pub(crate) fn from_shared(bytes: Arc<[u8]>) -> Self {
+        InputString::SharedBytes {
+            bytes,
+            validated: RefCell::new(false),
         }
     }
     /// Try to create an [`InputString`] from an open [`File`].
@@ -162,6 +189,7 @@ impl AsRef<[u8]> for InputString {
         match self {
             InputString::Utf8(s) => s.as_ref(),
             InputString::UncheckedBytes { bytes, .. } => &bytes[..],
+            InputString::SharedBytes { bytes, .. } => &bytes[..],
             #[cfg(feature = "mmap")]
             InputString::MappedBytes { bytes, .. } => &bytes[..],
         }
@@ -389,9 +417,19 @@ mod test {
         assert_eq!(s.as_str().unwrap(), "Hello world");
         assert_eq!(s.as_str().unwrap(), "Hello world");
 
+        let s = InputString::from_shared(b"Hello world"[..].into());
+        assert_eq!(s.as_ref(), b"Hello world");
+        assert_eq!(s.as_str().unwrap(), "Hello world");
+        assert_eq!(s.as_str().unwrap(), "Hello world");
+
         // bad utf-8
         let s: InputString = b"Hello \xff world".to_vec().into();
         assert_eq!(s.as_ref(), b"Hello \xff world");
+        assert!(s.as_str().is_err());
+
+        let s = InputString::from_shared(b"Hello \xff world"[..].into());
+        assert_eq!(s.as_ref(), b"Hello \xff world");
+        assert!(s.as_str().is_err());
         assert!(s.as_str().is_err());
     }
 

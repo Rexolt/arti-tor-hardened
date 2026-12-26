@@ -126,7 +126,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Storage manager used by [`DirMgr`] and
 /// [`BridgeDescMgr`](bridgedesc::BridgeDescMgr)
 ///
-/// Internally, this wraps up a sqlite database.
+/// Internally, this wraps up a sqlite database,
+/// which is on disk unless [`DirMgrConfig::in_memory`] is set.
 ///
 /// This is a handle, which is cheap to clone; clones share state.
 #[derive(Clone)]
@@ -804,7 +805,11 @@ impl<R: Runtime> DirMgr<R> {
         // to abort all our in-progress downloads, since they might be based on
         // no-longer-viable information.
         // NOTE: keep this in sync with the behaviour of `DirMgrConfig::update_from_config`
-        if new_config.cache_dir != config.cache_dir {
+        if new_config.in_memory != config.in_memory {
+            how.cannot_change("storage.in_memory")?;
+        }
+        // (We don't use cache_dir at all if we're keeping everything in memory.)
+        if !config.in_memory && new_config.cache_dir != config.cache_dir {
             how.cannot_change("storage.cache_dir")?;
         }
         if new_config.cache_trust != config.cache_trust {
@@ -1262,6 +1267,81 @@ mod test {
         let dirmgr = DirMgr::from_config(config, runtime, store, None, false).unwrap();
 
         (dir, dirmgr)
+    }
+
+    /// Return a configuration for keeping the cache in memory,
+    /// with a `cache_dir` that does not exist.
+    fn in_memory_config(dir: &TempDir) -> DirMgrConfig {
+        DirMgrConfig {
+            in_memory: true,
+            cache_dir: dir.path().join("cache"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn in_memory_store() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = TempDir::new().unwrap();
+            let config = in_memory_config(&dir);
+            let digest = [5_u8; 32];
+
+            // It makes no difference whether we're offline: a new store is
+            // always empty, and nobody else can have it locked.
+            for offline in [false, true] {
+                let store = DirMgrStore::new(&config, rt.clone(), offline).unwrap();
+                let clone = store.clone();
+                {
+                    let mut store = store.store.lock().unwrap();
+                    assert!(!store.is_readonly());
+                    assert!(store.microdescs(&[digest]).unwrap().is_empty());
+                    store
+                        .store_microdescs(&[("Fake micro", &digest)], rt.wallclock())
+                        .unwrap();
+                }
+                let found = clone.store.lock().unwrap().microdescs(&[digest]).unwrap();
+                assert_eq!(found.get(&digest).unwrap(), "Fake micro");
+            }
+
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn reconfigure_in_memory() {
+        use tor_config::Reconfigure;
+
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = TempDir::new().unwrap();
+            let in_memory = in_memory_config(&dir);
+            let on_disk = DirMgrConfig {
+                in_memory: false,
+                ..in_memory.clone()
+            };
+
+            for (old, new) in [(&in_memory, &on_disk), (&on_disk, &in_memory)] {
+                let store = DirMgrStore::new(old, rt.clone(), false).unwrap();
+                let mgr = DirMgr::from_config(old.clone(), rt.clone(), store, None, false).unwrap();
+
+                mgr.reconfigure(old, Reconfigure::AllOrNothing).unwrap();
+                let err = mgr.reconfigure(new, Reconfigure::AllOrNothing).unwrap_err();
+                assert!(err.to_string().contains("storage.in_memory"), "{err}");
+
+                // If we go ahead anyway, the old value stays in effect.
+                mgr.reconfigure(new, Reconfigure::WarnOnFailures).unwrap();
+                assert_eq!(mgr.config.get().in_memory, old.in_memory);
+            }
+
+            // The cache directory isn't used in memory, so it's okay to change it.
+            let store = DirMgrStore::new(&in_memory, rt.clone(), false).unwrap();
+            let mgr = DirMgr::from_config(in_memory.clone(), rt, store, None, false).unwrap();
+            let elsewhere = DirMgrConfig {
+                cache_dir: dir.path().join("elsewhere"),
+                ..in_memory
+            };
+            mgr.reconfigure(&elsewhere, Reconfigure::AllOrNothing)
+                .unwrap();
+        });
     }
 
     #[test]

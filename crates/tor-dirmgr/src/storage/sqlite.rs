@@ -2,13 +2,18 @@
 //!
 //! We store most objects in sqlite tables, except for very large ones,
 //! which we store as "blob" files in a separate directory.
+//!
+//! Alternatively, we can keep both the sqlite database and the blobs in memory:
+//! see [`SqliteStore::from_memory`].
 
 use super::ExpirationConfig;
 use crate::docmeta::{AuthCertMeta, ConsensusMeta};
 use crate::err::ReadOnlyStorageError;
+use crate::storage::blob_store::BlobStore;
 use crate::storage::{InputString, Store};
 use crate::{Error, Result};
 
+#[cfg(test)]
 use fs_mistrust::CheckedDir;
 use tor_basic_utils::PathExt as _;
 use tor_error::{internal, into_internal, warn_report};
@@ -23,7 +28,7 @@ use web_time_compat::SystemTimeExt;
 pub(crate) use {crate::storage::CachedBridgeDescriptor, tor_guardmgr::bridge::BridgeConfig};
 
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 use std::sync::Arc;
@@ -42,8 +47,9 @@ enum LockFile {
     /// We are not even trying to lock, but permitting write operations
     /// regardless.
     ///
-    /// This is the implementation we use for ephemeral testing databases.
-    /// Don't use it in production!
+    /// This is the implementation we use for databases in memory,
+    /// which nobody else can access.
+    /// Don't use it for anything on disk, except for testing!
     NotLocking,
 
     /// We aren't locked.
@@ -67,8 +73,8 @@ pub(crate) struct SqliteStore {
     conn: rusqlite::Connection,
     /// Location for the sqlite3 database; used to reopen it.
     sql_path: Option<PathBuf>,
-    /// Location to store blob files.
-    blob_dir: CheckedDir,
+    /// Location to store blobs.
+    blob_store: BlobStore,
     /// Lockfile to prevent concurrent write attempts from different
     /// processes.
     ///
@@ -109,7 +115,7 @@ pub(crate) struct SqliteStore {
 ///   and remove an entry from the ExtDocs before deleting the blob.
 /// - If we decide to roll back the transaction that adds the row to ExtDocs,
 ///   we delete the blob after doing so.
-/// - We use [`CheckedDir::write_and_replace`] to store blobs,
+/// - We use [`write_and_replace`](fs_mistrust::CheckedDir::write_and_replace) to store blobs,
 ///   so a half-formed blob shouldn't be common.
 ///   (We assume that "close" and "rename" are serialized by the OS,
 ///   so that _if_ the rename happens, the file is completely written.)
@@ -141,6 +147,14 @@ pub(crate) struct SqliteStore {
 /// _Corrupted_ blobs are also possible.  They can happen on FS corruption,
 /// or on somebody messing around with the cache directory manually.
 /// We do not attempt to tolerate corrupted blobs.
+///
+/// ## In memory
+///
+/// When we keep the blobs in memory (in a [`BlobStore::Memory`])
+/// they come and go together with the database,
+/// and nobody else can interfere with either of them.
+/// We follow the same practices anyway,
+/// so that we don't need to treat this case separately.
 ///
 /// ## On trade-offs
 ///
@@ -236,10 +250,25 @@ impl SqliteStore {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
         };
         let conn = rusqlite::Connection::open_with_flags(&sqlpath, flags)?;
-        let mut store = SqliteStore::from_conn_internal(conn, blob_dir, readonly)?;
+        let blob_store = BlobStore::Disk(blob_dir);
+        let mut store = SqliteStore::from_conn_internal(conn, blob_store, readonly)?;
         store.sql_path = Some(sqlpath);
         store.lockfile = lockfile;
         Ok(store)
+    }
+
+    /// Construct a new empty SqliteStore that keeps everything in memory.
+    ///
+    /// It does not use the disk at all: there is no database file, no blob
+    /// directory, and no lock file. The contents are lost when it is dropped.
+    ///
+    /// The result is always read-write, since nobody else can access it.
+    pub(crate) fn from_memory() -> Result<Self> {
+        let conn = rusqlite::Connection::open_in_memory()?;
+        // The journal of an in-memory database is always in memory too,
+        // but by default, temporary tables and indices may go to a file.
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        Self::from_conn_internal(conn, BlobStore::new_in_memory(), false)
     }
 
     /// Construct a new SqliteStore from a database connection and a location
@@ -251,16 +280,16 @@ impl SqliteStore {
     /// this database, since we will freely remove unreferenced files from this directory.
     #[cfg(test)]
     fn from_conn(conn: rusqlite::Connection, blob_dir: CheckedDir) -> Result<Self> {
-        Self::from_conn_internal(conn, blob_dir, false)
+        Self::from_conn_internal(conn, BlobStore::Disk(blob_dir), false)
     }
 
     /// Construct a new SqliteStore from a database connection and a location
-    /// for blob files.
+    /// for blobs.
     ///
     /// The `readonly` argument specifies whether the database connection should be read-only.
     fn from_conn_internal(
         conn: rusqlite::Connection,
-        blob_dir: CheckedDir,
+        blob_store: BlobStore,
         readonly: bool,
     ) -> Result<Self> {
         // sqlite (as of Jun 2024) does not enforce foreign keys automatically unless you set this
@@ -269,7 +298,7 @@ impl SqliteStore {
 
         let mut result = SqliteStore {
             conn,
-            blob_dir,
+            blob_store,
             lockfile: LockFile::NotLocking,
             sql_path: None,
         };
@@ -349,35 +378,26 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Read a blob from disk, mapping it if possible.
+    /// Read a blob, mapping it from disk if possible.
     ///
-    /// Return `Ok(Err(.))` if the file for the blob was not found on disk;
+    /// Return `Ok(Err(.))` if the blob was not found where it should be stored;
     /// returns an error in other cases.
     ///
     /// (See [`blob_consistency`] for information on why the blob might be absent.)
     fn read_blob(&self, path: &str) -> Result<StdResult<InputString, AbsentBlob>> {
-        let file = match self.blob_dir.open(path, OpenOptions::new().read(true)) {
-            Ok(file) => file,
-            Err(fs_mistrust::Error::NotFound(_)) => {
+        match self.blob_store.read(path)? {
+            Some(blob) => Ok(Ok(blob)),
+            None => {
                 warn!(
                     "{:?} was listed in the database, but its corresponding file had been deleted",
                     path
                 );
-                return Ok(Err(AbsentBlob::VanishedFile));
+                Ok(Err(AbsentBlob::VanishedFile))
             }
-            Err(e) => return Err(e.into()),
-        };
-
-        InputString::load(file)
-            .map_err(|err| Error::CacheFile {
-                action: "loading",
-                fname: PathBuf::from(path),
-                error: Arc::new(err),
-            })
-            .map(Ok)
+        }
     }
 
-    /// Write a file to disk as a blob, and record it in the ExtDocs table.
+    /// Store a blob, and record it in the ExtDocs table.
     ///
     /// Return a SavedBlobHandle that describes where the blob is, and which
     /// can be used either to commit the blob or delete it.
@@ -395,14 +415,13 @@ impl SqliteStore {
         let digeststr = format!("{}-{}", digest_type, digest);
         let fname = format!("{}_{}", doctype, digeststr);
 
-        let full_path = self.blob_dir.join(&fname)?;
-        let unlinker = blob_handle::Unlinker::new(&full_path);
-        self.blob_dir
+        let unlinker = blob_handle::Unlinker::new(&self.blob_store, &fname);
+        self.blob_store
             .write_and_replace(&fname, contents)
             .map_err(|e| match e {
                 fs_mistrust::Error::Io { err, .. } => Error::CacheFile {
                     action: "saving",
-                    fname: full_path,
+                    fname: self.blob_store.path_for_error(&fname),
                     error: err,
                 },
                 err => err.into(),
@@ -478,7 +497,7 @@ impl SqliteStore {
     /// that the blob is removed from the ExtDocs table.
     fn remove_blob_or_warn<P: AsRef<Path>>(&self, fname: P) {
         let fname = fname.as_ref();
-        if let Err(e) = self.blob_dir.remove_file(fname) {
+        if let Err(e) = self.blob_store.remove(fname) {
             warn_report!(e, "Unable to remove {}", fname.display_lossy());
         }
     }
@@ -493,61 +512,43 @@ impl SqliteStore {
         expiration: &ExpirationConfig,
     ) -> Result<()> {
         // Now, look for any unreferenced blobs that are a bit old.
-        for ent in self.blob_dir.read_directory(".")?.flatten() {
-            let md_error = |io_error| Error::CacheFile {
-                action: "getting metadata",
-                fname: ent.file_name().into(),
-                error: Arc::new(io_error),
-            };
-            let ent_modified: OffsetDateTime = ent
-                .metadata()
-                .map_err(md_error)?
-                .modified()
-                .map_err(md_error)?
-                .into();
-            if ent_modified.saturating_add(expiration.consensuses) >= now {
+        for (name, modified) in self.blob_store.list()? {
+            if OffsetDateTime::from(modified).saturating_add(expiration.consensuses) >= now {
                 // this file is sufficiently recent that we should not remove it, just to be cautious.
                 continue;
             }
-            let filename = match ent.file_name().into_string() {
-                Ok(s) => s,
-                Err(os_str) => {
-                    // This filename wasn't utf-8.  We will never create one of these.
-                    warn!(
-                        "Removing bizarre file '{}' from blob store.",
-                        os_str.to_string_lossy()
-                    );
-                    self.remove_blob_or_warn(ent.file_name());
-                    continue;
-                }
+            let Some(filename) = name.to_str() else {
+                // This filename wasn't utf-8.  We will never create one of these.
+                warn!(
+                    "Removing bizarre file '{}' from blob store.",
+                    name.to_string_lossy()
+                );
+                self.remove_blob_or_warn(&name);
+                continue;
             };
             let found: (u32,) =
                 self.conn
-                    .query_row(COUNT_EXTDOC_BY_PATH, params![&filename], |row| {
+                    .query_row(COUNT_EXTDOC_BY_PATH, params![filename], |row| {
                         row.try_into()
                     })?;
             if found == (0,) {
-                warn!("Removing unreferenced file '{}' from blob store", &filename);
-                self.remove_blob_or_warn(ent.file_name());
+                warn!("Removing unreferenced file '{}' from blob store", filename);
+                self.remove_blob_or_warn(filename);
             }
         }
 
         Ok(())
     }
 
-    /// Remove any entry in the ExtDocs table for which a blob file is vanished.
+    /// Remove any entry in the ExtDocs table for which a blob is vanished.
     ///
-    /// This method is `O(n)` in the size of the ExtDocs table and the size of the directory.
+    /// This method is `O(n)` in the size of the ExtDocs table and the number of blobs.
     /// It doesn't take self, to avoid problems with the borrow checker.
     fn remove_entries_for_vanished_blobs<'a>(
-        blob_dir: &CheckedDir,
+        blob_store: &BlobStore,
         tx: &Transaction<'a>,
     ) -> Result<usize> {
-        let in_directory: HashSet<PathBuf> = blob_dir
-            .read_directory(".")?
-            .flatten()
-            .map(|dir_entry| PathBuf::from(dir_entry.file_name()))
-            .collect();
+        let in_store = blob_store.names()?;
         let in_db: Vec<String> = tx
             .prepare(FIND_ALL_EXTDOC_FILENAMES)?
             .query_map([], |row| row.get::<_, String>(0))?
@@ -555,7 +556,7 @@ impl SqliteStore {
 
         let mut n_removed = 0;
         for fname in in_db {
-            if in_directory.contains(Path::new(&fname)) {
+            if in_store.contains(OsStr::new(&fname)) {
                 // The blob is present; great!
                 continue;
             }
@@ -666,20 +667,17 @@ impl Store for SqliteStore {
 
         tx.commit()?;
         // Now that the transaction has been committed, these blobs are
-        // unreferenced in the ExtDocs table, and we can remove them from disk.
+        // unreferenced in the ExtDocs table, and we can remove them.
         let mut remove_blob_files: HashSet<_> = expired_blobs.iter().collect();
         remove_blob_files.extend(remove_consensus_blobs.iter());
 
         for name in remove_blob_files {
-            let fname = self.blob_dir.join(name);
-            if let Ok(fname) = fname {
-                if let Err(e) = std::fs::remove_file(&fname) {
-                    warn_report!(
-                        e,
-                        "Couldn't remove orphaned blob file {}",
-                        fname.display_lossy()
-                    );
-                }
+            if let Err(e) = self.blob_store.remove(name) {
+                warn_report!(
+                    e,
+                    "Couldn't remove orphaned blob file {}",
+                    self.blob_store.path_for_error(name).display_lossy()
+                );
             }
         }
 
@@ -717,7 +715,7 @@ impl Store for SqliteStore {
         // or we could add a mutex,
         // or we could just not use a transaction object.
         let tx = self.conn.unchecked_transaction()?;
-        Self::remove_entries_for_vanished_blobs(&self.blob_dir, &tx)?;
+        Self::remove_entries_for_vanished_blobs(&self.blob_store, &tx)?;
         tx.commit()?;
 
         match self.latest_consensus_internal(flavor, pending)? {
@@ -1040,14 +1038,13 @@ impl Store for SqliteStore {
 
 /// Functionality related to uncommitted blobs.
 mod blob_handle {
-    use std::path::{Path, PathBuf};
-
     use crate::Result;
+    use crate::storage::blob_store::BlobStore;
     use rusqlite::Transaction;
     use tor_basic_utils::PathExt as _;
     use tor_error::warn_report;
 
-    /// Handle to a blob that we have saved to disk but
+    /// Handle to a blob that we have stored but
     /// not yet committed to
     /// the database, and the database transaction where we added a reference to it.
     ///
@@ -1115,36 +1112,36 @@ mod blob_handle {
         }
     }
 
-    /// Handle to a file which we might have to delete.
+    /// Handle to a blob which we might have to delete.
     ///
-    /// When this handle is dropped, the file gets deleted, unless you have
+    /// When this handle is dropped, the blob gets deleted, unless you have
     /// first called [`Unlinker::forget`].
     pub(super) struct Unlinker {
-        /// The location of the file to remove, or None if we shouldn't
+        /// The location and name of the blob to remove, or None if we shouldn't
         /// remove it.
-        p: Option<PathBuf>,
+        blob: Option<(BlobStore, String)>,
     }
     impl Unlinker {
-        /// Make a new Unlinker for a given filename.
-        pub(super) fn new<P: AsRef<Path>>(p: P) -> Self {
+        /// Make a new Unlinker for the blob called `fname` in `blob_store`.
+        pub(super) fn new(blob_store: &BlobStore, fname: &str) -> Self {
             Unlinker {
-                p: Some(p.as_ref().to_path_buf()),
+                blob: Some((blob_store.clone(), fname.to_owned())),
             }
         }
-        /// Forget about this unlinker, so that the corresponding file won't
+        /// Forget about this unlinker, so that the corresponding blob won't
         /// get dropped.
         fn forget(mut self) {
-            self.p = None;
+            self.blob = None;
         }
     }
     impl Drop for Unlinker {
         fn drop(&mut self) {
-            if let Some(p) = self.p.take() {
-                if let Err(e) = std::fs::remove_file(&p) {
+            if let Some((blob_store, fname)) = self.blob.take() {
+                if let Err(e) = blob_store.remove(&fname) {
                     warn_report!(
                         e,
                         "Couldn't remove rolled-back blob file {}",
-                        p.display_lossy()
+                        blob_store.path_for_error(&fname).display_lossy()
                     );
                 }
             }
@@ -1506,6 +1503,184 @@ pub(crate) mod test {
         Ok((tmp_dir, store))
     }
 
+    /// Run `check` on an empty store on disk, and on an empty store in memory.
+    fn on_each_backend(check: fn(SqliteStore) -> Result<()>) -> Result<()> {
+        let (_tmp_dir, store) = new_empty()?;
+        check(store)?;
+        check(SqliteStore::from_memory()?)
+    }
+
+    /// Return the directory where a disk-backed store keeps its blobs.
+    fn blob_dir(store: &SqliteStore) -> &CheckedDir {
+        match &store.blob_store {
+            BlobStore::Disk(dir) => dir,
+            BlobStore::Memory(_) => panic!("not a disk-backed store"),
+        }
+    }
+
+    /// Return the number of rows in the ExtDocs table.
+    fn n_extdocs(store: &SqliteStore) -> Result<u32> {
+        Ok(store
+            .conn
+            .query_row("SELECT COUNT(filename) FROM ExtDocs", [], |row| row.get(0))?)
+    }
+
+    /// Save a blob whose digest is made up from `idx`, and return its filename.
+    fn save_example_blob(
+        store: &mut SqliteStore,
+        idx: u8,
+        contents: &str,
+        expires: OffsetDateTime,
+    ) -> Result<String> {
+        store.save_blob(contents.as_bytes(), "blob", "sha1", &[idx; 20], expires)
+    }
+
+    /// Return a `ConsensusMeta` for a consensus that is valid from now on.
+    fn example_cmeta() -> ConsensusMeta {
+        let now = now_utc();
+        ConsensusMeta::new(
+            tor_netdoc::doc::netstatus::Lifetime::new(
+                now.into(),
+                (now + 1.hours()).into(),
+                (now + 2.hours()).into(),
+            )
+            .unwrap(),
+            [0xAB; 32],
+            [0xBC; 32],
+        )
+    }
+
+    #[test]
+    fn memory_store_is_writable_and_has_no_files() -> Result<()> {
+        let mut store = SqliteStore::from_memory()?;
+        assert!(!store.is_readonly());
+        assert!(store.upgrade_to_readwrite()?);
+        assert!(!store.is_readonly());
+
+        // Neither the database, nor its journal, nor temporary tables are on disk.
+        assert!(store.conn.path().unwrap_or_default().is_empty());
+        let journal_mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        assert_eq!(journal_mode, "memory");
+        let temp_store: u32 = store
+            .conn
+            .query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+        assert_eq!(temp_store, 2); // 2 is "MEMORY".
+        Ok(())
+    }
+
+    #[test]
+    fn memory_stores_are_independent() -> Result<()> {
+        let mut store1 = SqliteStore::from_memory()?;
+        let store2 = SqliteStore::from_memory()?;
+        store1.store_consensus(
+            &example_cmeta(),
+            ConsensusFlavor::Microdesc,
+            false,
+            "Pretend this is a consensus",
+        )?;
+        assert!(
+            store2
+                .latest_consensus(ConsensusFlavor::Microdesc, None)?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_blobs_expire() -> Result<()> {
+        let mut store = SqliteStore::from_memory()?;
+        let now = now_utc();
+        let current = save_example_blob(&mut store, 1, "Hello world", now + 1.weeks())?;
+        let expired = save_example_blob(&mut store, 2, "Goodbye", now - 1.weeks())?;
+        assert_eq!(store.read_blob(&expired)?.unwrap().as_str()?, "Goodbye");
+
+        store.expire_all(&EXPIRATION_DEFAULTS)?;
+
+        assert_eq!(store.read_blob(&current)?.unwrap().as_str()?, "Hello world");
+        assert!(store.blob_store.read(&expired)?.is_none());
+        assert_eq!(n_extdocs(&store)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_orphaned_blobs() -> Result<()> {
+        let mut store = SqliteStore::from_memory()?;
+        let now = now_utc();
+        let good = save_example_blob(&mut store, 1, "referenced", now + 1.weeks())?;
+        for name in ["fairly_new", "fairly_old"] {
+            store.blob_store.write_and_replace(name, b"orphaned")?;
+        }
+        // Only the time when a blob was stored matters for orphaned blobs,
+        // and only orphaned blobs are removed for being old.
+        store
+            .blob_store
+            .set_modified(&good, (now - 1.weeks()).into());
+        store
+            .blob_store
+            .set_modified("fairly_old", (now - 1.weeks()).into());
+
+        store.remove_unreferenced_blobs(now, &EXPIRATION_DEFAULTS)?;
+
+        assert!(store.blob_store.read(&good)?.is_some());
+        assert!(store.blob_store.read("fairly_new")?.is_some());
+        assert!(store.blob_store.read("fairly_old")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn memory_vanished_blob() -> Result<()> {
+        let mut store = SqliteStore::from_memory()?;
+        store.store_consensus(
+            &example_cmeta(),
+            ConsensusFlavor::Microdesc,
+            false,
+            "Pretend this is a consensus",
+        )?;
+        let names = store.blob_store.names()?;
+        let [fname] = &names.iter().collect::<Vec<_>>()[..] else {
+            panic!("expected one blob, found {names:?}");
+        };
+        let fname = fname.to_str().unwrap();
+
+        store.blob_store.remove(fname)?;
+        assert!(matches!(
+            store.read_blob(fname)?,
+            Err(AbsentBlob::VanishedFile)
+        ));
+
+        // The store notices, and forgets about the blob.
+        assert_eq!(n_extdocs(&store)?, 1);
+        assert!(
+            store
+                .latest_consensus(ConsensusFlavor::Microdesc, None)?
+                .is_none()
+        );
+        assert_eq!(n_extdocs(&store)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn uncommitted_blob_is_rolled_back() -> Result<()> {
+        on_each_backend(|mut store| {
+            let handle = store.save_blob_internal(
+                b"Hello world",
+                "greeting",
+                "sha1",
+                &[1; 20],
+                now_utc() + 1.weeks(),
+            )?;
+            let fname = handle.fname().to_string();
+            drop(handle);
+
+            assert!(store.blob_store.read(&fname)?.is_none());
+            assert!(store.blob_store.names()?.is_empty());
+            assert_eq!(n_extdocs(&store)?, 0);
+            Ok(())
+        })
+    }
+
     #[test]
     fn init() -> Result<()> {
         let tmp_dir = tempdir().unwrap();
@@ -1547,14 +1722,14 @@ pub(crate) mod test {
     fn bad_blob_fname() -> Result<()> {
         let (_tmp_dir, store) = new_empty()?;
 
-        assert!(store.blob_dir.join("abcd").is_ok());
-        assert!(store.blob_dir.join("abcd..").is_ok());
-        assert!(store.blob_dir.join("..abcd..").is_ok());
-        assert!(store.blob_dir.join(".abcd").is_ok());
+        assert!(blob_dir(&store).join("abcd").is_ok());
+        assert!(blob_dir(&store).join("abcd..").is_ok());
+        assert!(blob_dir(&store).join("..abcd..").is_ok());
+        assert!(blob_dir(&store).join(".abcd").is_ok());
 
-        assert!(store.blob_dir.join("..").is_err());
-        assert!(store.blob_dir.join("../abcd").is_err());
-        assert!(store.blob_dir.join("/abcd").is_err());
+        assert!(blob_dir(&store).join("..").is_err());
+        assert!(blob_dir(&store).join("../abcd").is_err());
+        assert!(blob_dir(&store).join("/abcd").is_err());
 
         Ok(())
     }
@@ -1587,11 +1762,11 @@ pub(crate) mod test {
             "greeting_sha1-7b502c3a1f48c8609ae212cdfb639dee39673f5e"
         );
         assert_eq!(
-            &std::fs::read(store.blob_dir.join(&fname1)?).unwrap()[..],
+            &std::fs::read(blob_dir(&store).join(&fname1)?).unwrap()[..],
             b"Hello world"
         );
         assert_eq!(
-            &std::fs::read(store.blob_dir.join(&fname2)?).unwrap()[..],
+            &std::fs::read(blob_dir(&store).join(&fname2)?).unwrap()[..],
             b"Goodbye, dear friends"
         );
 
@@ -1606,10 +1781,10 @@ pub(crate) mod test {
         // Now expire: the second file should go away.
         store.expire_all(&EXPIRATION_DEFAULTS)?;
         assert_eq!(
-            &std::fs::read(store.blob_dir.join(&fname1)?).unwrap()[..],
+            &std::fs::read(blob_dir(&store).join(&fname1)?).unwrap()[..],
             b"Hello world"
         );
-        assert!(std::fs::read(store.blob_dir.join(&fname2)?).is_err());
+        assert!(std::fs::read(blob_dir(&store).join(&fname2)?).is_err());
         let n: u32 = store
             .conn
             .query_row("SELECT COUNT(filename) FROM ExtDocs", [], |row| row.get(0))?;
@@ -1620,9 +1795,12 @@ pub(crate) mod test {
 
     #[test]
     fn consensus() -> Result<()> {
+        on_each_backend(check_consensus)
+    }
+
+    fn check_consensus(mut store: SqliteStore) -> Result<()> {
         use tor_netdoc::doc::netstatus;
 
-        let (_tmp_dir, mut store) = new_empty()?;
         let now = now_utc();
         let one_hour = 1.hours();
 
@@ -1726,7 +1904,10 @@ pub(crate) mod test {
 
     #[test]
     fn authcerts() -> Result<()> {
-        let (_tmp_dir, mut store) = new_empty()?;
+        on_each_backend(check_authcerts)
+    }
+
+    fn check_authcerts(mut store: SqliteStore) -> Result<()> {
         let now = now_utc();
         let one_hour = 1.hours();
 
@@ -1752,8 +1933,10 @@ pub(crate) mod test {
 
     #[test]
     fn microdescs() -> Result<()> {
-        let (_tmp_dir, mut store) = new_empty()?;
+        on_each_backend(check_microdescs)
+    }
 
+    fn check_microdescs(mut store: SqliteStore) -> Result<()> {
         let now = now_utc();
         let one_day = 1.days();
 
@@ -1793,8 +1976,11 @@ pub(crate) mod test {
     #[test]
     #[cfg(feature = "routerdesc")]
     fn routerdescs() -> Result<()> {
-        let (_tmp_dir, mut store) = new_empty()?;
+        on_each_backend(check_routerdescs)
+    }
 
+    #[cfg(feature = "routerdesc")]
+    fn check_routerdescs(mut store: SqliteStore) -> Result<()> {
         let now = now_utc();
         let one_day = 1.days();
         let long_ago: OffsetDateTime = now - one_day * 100;
@@ -1862,11 +2048,11 @@ pub(crate) mod test {
     fn orphaned_blobs() -> Result<()> {
         let (_tmp_dir, mut store) = new_empty()?;
         /*
-        for ent in store.blob_dir.read_directory(".")?.flatten() {
+        for ent in blob_dir(&store).read_directory(".")?.flatten() {
             println!("{:?}", ent);
         }
         */
-        assert_eq!(store.blob_dir.read_directory(".")?.count(), 0);
+        assert_eq!(blob_dir(&store).read_directory(".")?.count(), 0);
 
         let now = now_utc();
         let one_week = 1.weeks();
@@ -1877,26 +2063,22 @@ pub(crate) mod test {
             &hex!("2149c2a7dbf5be2bb36fb3c5080d0fb14cb3355c"),
             now + one_week,
         )?;
-        assert_eq!(store.blob_dir.read_directory(".")?.count(), 1);
+        assert_eq!(blob_dir(&store).read_directory(".")?.count(), 1);
 
         // Now, create a two orphaned blobs: one with a recent timestamp, and one with an older
         // timestamp.
-        store
-            .blob_dir
-            .write_and_replace("fairly_new", b"new contents will stay")?;
-        store
-            .blob_dir
-            .write_and_replace("fairly_old", b"old contents will be removed")?;
+        blob_dir(&store).write_and_replace("fairly_new", b"new contents will stay")?;
+        blob_dir(&store).write_and_replace("fairly_old", b"old contents will be removed")?;
         filetime::set_file_mtime(
-            store.blob_dir.join("fairly_old")?,
+            blob_dir(&store).join("fairly_old")?,
             SystemTime::from(now - one_week).into(),
         )
         .expect("Can't adjust mtime");
 
-        assert_eq!(store.blob_dir.read_directory(".")?.count(), 3);
+        assert_eq!(blob_dir(&store).read_directory(".")?.count(), 3);
 
         store.remove_unreferenced_blobs(now, &EXPIRATION_DEFAULTS)?;
-        assert_eq!(store.blob_dir.read_directory(".")?.count(), 2);
+        assert_eq!(blob_dir(&store).read_directory(".")?.count(), 2);
 
         Ok(())
     }
@@ -1918,9 +2100,9 @@ pub(crate) mod test {
             now + one_week,
         )?;
 
-        assert_eq!(store.blob_dir.read_directory(".")?.count(), 1);
+        assert_eq!(blob_dir(&store).read_directory(".")?.count(), 1);
         assert_eq!(
-            &std::fs::read(store.blob_dir.join(&fname)?).unwrap()[..],
+            &std::fs::read(blob_dir(&store).join(&fname)?).unwrap()[..],
             b"pretend this is a consensus"
         );
         let n: u32 = store
@@ -1929,7 +2111,7 @@ pub(crate) mod test {
         assert_eq!(n, 1);
 
         store.expire_all(&EXPIRATION_DEFAULTS)?;
-        assert_eq!(store.blob_dir.read_directory(".")?.count(), 0);
+        assert_eq!(blob_dir(&store).read_directory(".")?.count(), 0);
 
         let n: u32 = store
             .conn
@@ -1962,14 +2144,14 @@ pub(crate) mod test {
         }
 
         // Delete the odd-numbered blobs.
-        store.blob_dir.remove_file(&fnames[1])?;
-        store.blob_dir.remove_file(&fnames[3])?;
-        store.blob_dir.remove_file(&fnames[5])?;
-        store.blob_dir.remove_file(&fnames[7])?;
+        blob_dir(&store).remove_file(&fnames[1])?;
+        blob_dir(&store).remove_file(&fnames[3])?;
+        blob_dir(&store).remove_file(&fnames[5])?;
+        blob_dir(&store).remove_file(&fnames[7])?;
 
         let n_removed = {
             let tx = store.conn.transaction()?;
-            let n = SqliteStore::remove_entries_for_vanished_blobs(&store.blob_dir, &tx)?;
+            let n = SqliteStore::remove_entries_for_vanished_blobs(&store.blob_store, &tx)?;
             tx.commit()?;
             n
         };
@@ -1995,8 +2177,10 @@ pub(crate) mod test {
 
     #[test]
     fn protocol_statuses() -> Result<()> {
-        let (_tmp_dir, mut store) = new_empty()?;
+        on_each_backend(check_protocol_statuses)
+    }
 
+    fn check_protocol_statuses(mut store: SqliteStore) -> Result<()> {
         let now = SystemTime::get();
         let hour = 1.hours();
 

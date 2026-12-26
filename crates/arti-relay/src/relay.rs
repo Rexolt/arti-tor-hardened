@@ -148,6 +148,7 @@ impl InertTorRelay {
 
         let dirmgr_config = DirMgrConfig {
             cache_dir: cache_path,
+            in_memory: false,
             cache_trust: config.storage.permissions().clone(),
             network: config.tor_network.clone(),
             schedule: Default::default(),
