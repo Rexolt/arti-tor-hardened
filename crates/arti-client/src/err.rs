@@ -324,6 +324,14 @@ enum ErrorDetail {
         action: &'static str
     },
 
+    /// Everything is supposed to be kept in memory (with `storage.in_memory`),
+    /// but we were also asked to use something that needs the disk.
+    #[error("In-memory storage is incompatible with {0}")]
+    IncompatibleMemoryStorage(
+        /// What it was that needs the disk.
+        &'static str
+    ),
+
     /// Encountered a malformed client specifier.
     #[error("Bad client specifier")]
     BadClientSpecifier(#[from] tor_keymgr::ArtiPathSyntaxError),
@@ -454,6 +462,7 @@ impl tor_error::HasKind for ErrorDetail {
             E::NoDir { error, .. } => error.kind(),
             E::Keystore(e) => e.kind(),
             E::KeystoreRequired { .. } => EK::InvalidConfig,
+            E::IncompatibleMemoryStorage(_) => EK::InvalidConfig,
             E::BadClientSpecifier(_) => EK::InvalidConfig,
             E::FsMistrust(_) => EK::FsPermissions,
             E::MissingProtocol(_) => EK::SoftwareDeprecated,

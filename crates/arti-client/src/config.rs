@@ -186,6 +186,9 @@ fn default_dns_resolve_ptr_timeout() -> Duration {
 ///
 /// This section is for read/write storage.
 ///
+/// Alternatively, everything can be kept in memory, and the disk not used at all:
+/// see [`in_memory`](StorageConfigBuilder::in_memory).
+///
 /// You cannot change this section on a running Arti client.
 #[derive(Debug, Clone, Deftly, Eq, PartialEq)]
 #[derive_deftly(TorConfig)]
@@ -212,6 +215,37 @@ pub struct StorageConfig {
     // Usage note: see the note for `cache_dir`, above.
     #[deftly(tor_config(default = "default_state_dir()", setter(into)))]
     state_dir: CfgPath,
+
+    /// Keep all state and cached information in memory only.
+    ///
+    /// If this is true, `cache_dir` and `state_dir` are ignored,
+    /// and the client does not read or write any state, cache, or lock files.
+    /// Everything is lost when the `TorClient` is dropped,
+    /// so every new client needs to download the whole directory,
+    /// and to choose new guards.
+    ///
+    /// Choosing new guards often is bad for anonymity in the long run:
+    /// every new choice is another chance of picking a malicious relay.
+    /// Use this option when leaving no traces on the disk matters more to you.
+    ///
+    /// This is incompatible with everything that needs files or directories of its own,
+    /// and leads to an error of kind [`InvalidConfig`](tor_error::ErrorKind::InvalidConfig)
+    /// in combination with:
+    ///
+    ///  * A native keystore, or C Tor keystores.
+    ///    (Creating a client fails. With the `keymgr` feature, the native keystore is used
+    ///    by default, so you need to set `enabled = false` in `storage.keystore`.)
+    ///  * Running onion services. (Launching or creating a service fails.)
+    ///  * The `pt-client` feature, for pluggable transports. (Bootstrapping fails,
+    ///    even if there are no transports in the configuration.)
+    ///
+    /// This only concerns the files that `arti-client` manages.
+    /// It does not stop the operating system from writing memory to the disk,
+    /// in swap space or in a core dump.
+    ///
+    /// The default is false.
+    #[deftly(tor_config(default))]
+    pub(crate) in_memory: bool,
 
     /// Location on disk for the Arti keystore.
     //
@@ -744,11 +778,19 @@ impl TorClientConfig {
     /// Try to create a DirMgrConfig corresponding to this object.
     #[rustfmt::skip]
     pub fn dir_mgr_config(&self) -> Result<dir::DirMgrConfig, ConfigBuildError> {
+        let in_memory = self.storage.in_memory;
+        let cache_dir = if in_memory {
+            // This won't be used, so it doesn't need to be possible to expand it.
+            PathBuf::new()
+        } else {
+            self.storage.expand_cache_dir(&self.path_resolver)?
+        };
         Ok(dir::DirMgrConfig {
             network:             self.tor_network        .clone(),
             schedule:            self.download_schedule  .clone(),
             tolerance:           self.directory_tolerance.clone(),
-            cache_dir:           self.storage.expand_cache_dir(&self.path_resolver)?,
+            cache_dir,
+            in_memory,
             cache_trust:         self.storage.permissions.clone(),
             override_net_params: self.override_net_params.clone(),
             extensions:          Default::default(),
@@ -806,6 +848,9 @@ impl TorClientConfigBuilder {
     ///
     /// All other configuration options are set to their defaults, except `storage.keystore.path`,
     /// which is derived from the specified state directory.
+    ///
+    /// The directories are ignored if you also set `storage.in_memory`.
+    /// If that is what you want, use [`TorClientConfigBuilder::in_memory`] instead.
     pub fn from_directories<P, Q>(state_dir: P, cache_dir: Q) -> Self
     where
         P: AsRef<Path>,
@@ -818,6 +863,32 @@ impl TorClientConfigBuilder {
             .cache_dir(CfgPath::new_literal(cache_dir.as_ref()))
             .state_dir(CfgPath::new_literal(state_dir.as_ref()));
 
+        builder
+    }
+
+    /// Returns a `TorClientConfigBuilder` for a client that keeps all of its state
+    /// and cached information in memory, and does not use the disk.
+    ///
+    /// All other configuration options are set to their defaults.
+    ///
+    /// See [`StorageConfigBuilder::in_memory`] for what this means, and what it is
+    /// incompatible with. In particular, with the `keymgr` feature,
+    /// you need to disable the keystore too:
+    ///
+    /// ```
+    /// # fn demo() -> Result<(), arti_client::config::ConfigBuildError> {
+    /// use arti_client::config::{BoolOrAuto, TorClientConfigBuilder};
+    ///
+    /// let mut builder = TorClientConfigBuilder::in_memory();
+    /// # #[cfg(feature = "keymgr")]
+    /// builder.storage().keystore().enabled(BoolOrAuto::Explicit(false));
+    /// let config = builder.build()?;
+    /// # Ok(()) }
+    /// # demo().unwrap();
+    /// ```
+    pub fn in_memory() -> Self {
+        let mut builder = Self::default();
+        builder.storage().in_memory(true);
         builder
     }
 
@@ -887,6 +958,41 @@ mod test {
         let b2 = TorClientConfigBuilder::default();
         let dflt2 = b2.build().unwrap();
         assert_eq!(&dflt, &dflt2);
+    }
+
+    #[test]
+    fn in_memory_storage_is_opt_in() {
+        assert!(!TorClientConfig::default().storage.in_memory);
+        let mut b = TorClientConfigBuilder::from_directories("/state", "/cache");
+        assert!(!b.build().unwrap().storage.in_memory);
+
+        b.storage().in_memory(true);
+        assert!(b.build().unwrap().storage.in_memory);
+        let cfg = TorClientConfigBuilder::in_memory().build().unwrap();
+        assert!(cfg.storage.in_memory);
+
+        let b: TorClientConfigBuilder = toml::from_str("[storage]\nin_memory = true\n").unwrap();
+        assert_eq!(b.build().unwrap(), cfg);
+    }
+
+    /// In memory, we don't use the directories, so it doesn't matter whether
+    /// we can even tell where they are.
+    #[test]
+    fn dir_mgr_config_in_memory() {
+        let mut b = TorClientConfigBuilder::default();
+        b.storage()
+            .cache_dir(CfgPath::new("${NO_SUCH_VARIABLE}/cache".to_owned()));
+        assert!(b.build().unwrap().dir_mgr_config().is_err());
+
+        b.storage().in_memory(true);
+        let dir_cfg = b.build().unwrap().dir_mgr_config().unwrap();
+        assert!(dir_cfg.in_memory);
+        assert_eq!(dir_cfg.cache_dir, PathBuf::new());
+
+        let b = TorClientConfigBuilder::from_directories("/state", "/cache");
+        let dir_cfg = b.build().unwrap().dir_mgr_config().unwrap();
+        assert!(!dir_cfg.in_memory);
+        assert_eq!(dir_cfg.cache_dir, PathBuf::from("/cache"));
     }
 
     /// Onion service clients must not end up without vanguards just because

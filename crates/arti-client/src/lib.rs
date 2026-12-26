@@ -61,7 +61,8 @@ pub mod rpc;
 mod util;
 
 pub mod config;
-pub mod status;
+pub mod statemgr;
+mod status;
 
 pub use address::{DangerouslyIntoTorAddr, IntoTorAddr, TorAddr, TorAddrError};
 pub use builder::{MAX_LOCAL_RESOURCE_TIMEOUT, TorClientBuilder};

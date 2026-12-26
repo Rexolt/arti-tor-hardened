@@ -28,8 +28,6 @@ use tor_keymgr::Keystore;
 use tor_memquota::MemoryQuotaTracker;
 use tor_netdir::{NetDirProvider, params::NetParameters};
 use tor_persist::StateMgr;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-use tor_persist::TestingStateMgr;
 use tor_proto::client::stream::{DataStream, IpVersionPreference, StreamParameters};
 #[cfg(all(
     any(feature = "native-tls", feature = "rustls"),
@@ -55,7 +53,10 @@ use tor_hsservice::HsIdKeypairSpecifier;
 #[cfg(all(feature = "onion-service-client", feature = "experimental-api"))]
 use {tor_hscrypto::pk::HsIdKeypair, tor_keymgr::KeystoreSelector};
 
-use tor_keymgr::{ArtiNativeKeystore, KeyMgr, KeyMgrBuilder, config::ArtiKeystoreKind};
+use tor_keymgr::{
+    ArtiNativeKeystore, KeyMgr, KeyMgrBuilder,
+    config::{ArtiKeystoreConfig, ArtiKeystoreKind},
+};
 
 #[cfg(feature = "ephemeral-keystore")]
 use tor_keymgr::ArtiEphemeralKeystore;
@@ -69,18 +70,12 @@ use std::sync::{Arc, Mutex};
 use tor_rtcompat::SpawnExt;
 
 use crate::err::ErrorDetail;
+use crate::statemgr::UsingStateMgr;
 use crate::{TorClientBuilder, status, util};
 #[cfg(feature = "geoip")]
 use tor_geoip::CountryCode;
 use tor_rtcompat::scheduler::TaskHandle;
 use tracing::{debug, info, instrument, warn};
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use tor_persist::FsStateMgr as UsingStateMgr;
-
-// TODO wasm: This is not the right choice, but at least it compiles.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-use tor_persist::TestingStateMgr as UsingStateMgr;
 
 /// An active client session on the Tor network.
 ///
@@ -145,9 +140,11 @@ struct ClientShared<R: Runtime> {
     /// This path is configured via `[storage]` in the config but is not used directly as a
     /// StateDirectory in most places. Instead, its path and Mistrust information are copied
     /// to subsystems like `dirmgr`, `keymgr`, and `statemgr` during `TorClient` creation.
+    ///
+    /// This is `None` if we are keeping everything in memory.
     #[cfg(feature = "onion-service-service")]
-    state_directory: StateDirectory,
-    /// Location on disk where we store persistent data (cooked state manager).
+    state_directory: Option<StateDirectory>,
+    /// Location on disk (or in memory) where we store persistent data (cooked state manager).
     statemgr: UsingStateMgr,
 
     /// Directory manager persistent storage.
@@ -322,6 +319,9 @@ impl InertTorClient {
     fn create_keymgr(config: &TorClientConfig) -> StdResult<Option<Arc<KeyMgr>>, ErrorDetail> {
         let keystore = config.storage.keystore();
         let permissions = config.storage.permissions();
+        if config.storage.in_memory {
+            Self::check_keystore_in_memory(&keystore)?;
+        }
         let primary_store: Box<dyn Keystore> = match keystore.primary_kind() {
             Some(ArtiKeystoreKind::Native) => {
                 let (state_dir, _mistrust) = config.state_dir()?;
@@ -380,6 +380,27 @@ impl InertTorClient {
             .build()
             .map_err(|_| internal!("failed to build keymgr"))?;
         Ok(Some(Arc::new(keymgr)))
+    }
+
+    /// Return an error if using `keystore` would make us access the disk.
+    fn check_keystore_in_memory(keystore: &ArtiKeystoreConfig) -> StdResult<(), ErrorDetail> {
+        let kind = keystore.primary_kind();
+        if kind.is_none() {
+            // Keystore use is disabled. We ignore any C Tor keystores too.
+            return Ok(());
+        }
+        if keystore.ctor_svc_stores().next().is_some()
+            || keystore.ctor_client_stores().next().is_some()
+        {
+            return Err(ErrorDetail::IncompatibleMemoryStorage("C Tor keystores"));
+        }
+        match kind {
+            #[cfg(feature = "ephemeral-keystore")]
+            Some(ArtiKeystoreKind::Ephemeral) => Ok(()),
+            _ => Err(ErrorDetail::IncompatibleMemoryStorage(
+                "a native keystore (to disable it, set storage.keystore.enabled = false)",
+            )),
+        }
     }
 
     /// Generate a service discovery keypair for connecting to a hidden service running in
@@ -568,6 +589,10 @@ impl InertTorClient {
         config: &TorClientConfig,
         svc_config: tor_hsservice::OnionServiceConfig,
     ) -> crate::Result<tor_hsservice::OnionService> {
+        if config.storage.in_memory {
+            return Err(ErrorDetail::IncompatibleMemoryStorage("onion services").into());
+        }
+
         let keymgr = self.keymgr.as_ref().ok_or(ErrorDetail::KeystoreRequired {
             action: "create onion service",
         })?;
@@ -1032,10 +1057,13 @@ impl<R: Runtime> TorClient<R> {
 
         let path_resolver = Arc::new(config.path_resolver.clone());
 
-        let (state_dir, mistrust) = config.state_dir()?;
         #[cfg(feature = "onion-service-service")]
-        let state_directory =
-            StateDirectory::new(&state_dir, mistrust).map_err(ErrorDetail::StateAccess)?;
+        let state_directory = if config.storage.in_memory {
+            None
+        } else {
+            let (state_dir, mistrust) = config.state_dir()?;
+            Some(StateDirectory::new(state_dir, mistrust).map_err(ErrorDetail::StateAccess)?)
+        };
 
         let dormant = DormantMode::Normal;
 
@@ -1110,17 +1138,22 @@ impl<R: Runtime> TorClient<R> {
 
     /// Construct a state manager from the client configuration.
     fn statemgr_from_config(config: &TorClientConfig) -> Result<UsingStateMgr, ErrorDetail> {
+        if config.storage.in_memory {
+            return Ok(UsingStateMgr::Memory(tor_persist::MemStateMgr::new()));
+        }
+
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             use tor_persist::FsStateMgr;
 
             let (state_dir, mistrust) = config.state_dir()?;
             FsStateMgr::from_path_and_mistrust(state_dir, mistrust)
+                .map(UsingStateMgr::Disk)
                 .map_err(ErrorDetail::StateMgrSetup)
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            unimplemented!()
+            unimplemented!("on this platform, we only support storage.in_memory")
         }
     }
 
@@ -1157,10 +1190,14 @@ impl<R: Runtime> NotConstructedInner<R> {
         new_config: &TorClientConfig,
         how: tor_config::Reconfigure,
     ) -> StdResult<(), ErrorDetail> {
+        let in_memory = self.config.storage.in_memory;
+        if new_config.storage.in_memory != in_memory {
+            how.cannot_change("storage.in_memory")?;
+        }
         // We _do_ have to check the cache_dir, since we can't and won't change that
-        // while we're running.
+        // while we're running (unless we're not using it, since everything is in memory).
         // (We already checked the state_dir in ClientShared::reconfigure_inner.)
-        if new_config.storage.cache_dir != self.config.storage.cache_dir {
+        if !in_memory && new_config.storage.cache_dir != self.config.storage.cache_dir {
             how.cannot_change("storage.cache_dir")?;
         }
 
@@ -1169,6 +1206,10 @@ impl<R: Runtime> NotConstructedInner<R> {
         }
 
         self.config = new_config.clone();
+        // We get here in spite of a change to `in_memory` if we were told to only
+        // warn about it. We already have our storage, so the old value stays in effect:
+        // otherwise we could start using the disk later on.
+        self.config.storage.in_memory = in_memory;
 
         Ok(())
     }
@@ -1196,7 +1237,6 @@ impl<R: Runtime> RunningInner<R> {
         let memquota = &client.memquota;
         let statemgr = &client.statemgr;
         let path_resolver = &client.path_resolver;
-        let (state_dir, _) = config.state_dir()?;
 
         let chanmgr = Arc::new(
             tor_chanmgr::ChanMgr::new(
@@ -1213,6 +1253,13 @@ impl<R: Runtime> RunningInner<R> {
 
         #[cfg(feature = "pt-client")]
         let pt_mgr = {
+            // A PtMgr needs a directory, which it gives to the transports for their own state.
+            if config.storage.in_memory {
+                return Err(ErrorDetail::IncompatibleMemoryStorage(
+                    "pluggable transports (the pt-client feature)",
+                ));
+            }
+            let (state_dir, _) = config.state_dir()?;
             let pt_state_dir = state_dir.as_path().join("pt_state");
             config.storage.permissions().make_directory(&pt_state_dir)?;
 
@@ -2068,6 +2115,13 @@ impl<R: Runtime> TorClient<R> {
             return Ok(None);
         }
 
+        // Check this first: there's no point in bootstrapping if we can't launch the service.
+        let state_dir = self
+            .client
+            .state_directory
+            .clone()
+            .ok_or(ErrorDetail::IncompatibleMemoryStorage("onion services"))?;
+
         let running = self
             .client
             .initiate_bootstrap_if_needed("launch onion service")?;
@@ -2081,7 +2135,6 @@ impl<R: Runtime> TorClient<R> {
                 action: "launch onion service",
             })?
             .clone();
-        let state_dir = self.client.state_directory.clone();
 
         let service = tor_hsservice::OnionService::builder()
             .config(config) // TODO #1186: Allow override of KeyMgr for "ephemeral" operation?
@@ -2603,17 +2656,17 @@ impl<R: Runtime> ClientShared<R> {
         // non-reconfigurable anyways.
         let addr_cfg = &new_config.address_filter;
         let timeout_cfg = &new_config.stream_timeouts;
-        let state_cfg = new_config
-            .storage
-            .expand_state_dir(&self.path_resolver)
-            .map_err(wrap_err)?;
 
-        // TODO wasm: This ins't really how things should be long term,
-        // but once we have a more generic notion of configuring storage
-        // we can change this to comply with it.
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            if state_cfg != self.statemgr.path() {
+        if new_config.storage.in_memory != self.statemgr.is_in_memory() {
+            how.cannot_change("storage.in_memory").map_err(wrap_err)?;
+        }
+        // (If our state is in memory, we don't use the state_dir at all.)
+        if let Some(state_path) = self.statemgr.path() {
+            let state_cfg = new_config
+                .storage
+                .expand_state_dir(&self.path_resolver)
+                .map_err(wrap_err)?;
+            if state_cfg != state_path {
                 how.cannot_change("storage.state_dir").map_err(wrap_err)?;
             }
         }
@@ -2914,6 +2967,290 @@ mod test {
             tor_client
                 .reconfigure(&cfg, Reconfigure::AllOrNothing)
                 .unwrap();
+        });
+    }
+
+    /// Return a configuration for keeping everything in memory.
+    ///
+    /// Its directories would be created within `dir` if we tried to use them.
+    fn in_memory_config(dir: &tempfile::TempDir) -> TorClientConfigBuilder {
+        let mut b = TorClientConfigBuilder::from_directories(
+            dir.path().join("state"),
+            dir.path().join("cache"),
+        );
+        b.storage().in_memory(true);
+        // The default, native, keystore is on disk.
+        #[cfg(feature = "keymgr")]
+        b.storage().keystore().enabled(BoolOrAuto::Explicit(false));
+        b
+    }
+
+    /// Create a client that has not started running.
+    fn unbootstrapped<R: Runtime>(
+        rt: &R,
+        config: &TorClientConfigBuilder,
+    ) -> crate::Result<Arc<TorClient<R>>> {
+        TorClient::with_runtime(rt.clone())
+            .config(config.build().unwrap())
+            .create_unbootstrapped()
+    }
+
+    /// Make `client` construct its `RunningInner`, without waiting for it to bootstrap.
+    fn start<R: Runtime>(client: &TorClient<R>) -> StdResult<Arc<RunningInner<R>>, ErrorDetail> {
+        client.client.initiate_bootstrap_if_needed("run a test")
+    }
+
+    /// Return true if there is nothing at all in `dir`.
+    fn is_empty(dir: &tempfile::TempDir) -> bool {
+        std::fs::read_dir(dir.path()).unwrap().next().is_none()
+    }
+
+    #[test]
+    fn in_memory_client_uses_no_files() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let client = unbootstrapped(&rt, &in_memory_config(&dir)).unwrap();
+
+            let statemgr = &client.client.statemgr;
+            assert!(statemgr.can_store());
+            assert_eq!(statemgr.load::<String>("example").unwrap(), None);
+            statemgr.store("example", &"value").unwrap();
+            assert_eq!(
+                statemgr.load::<String>("example").unwrap().as_deref(),
+                Some("value")
+            );
+
+            // Nobody else can be using the same storage, so there's no lock conflict.
+            let client2 = unbootstrapped(&rt, &in_memory_config(&dir)).unwrap();
+            let statemgr2 = &client2.client.statemgr;
+            assert!(statemgr2.can_store());
+            assert_eq!(statemgr2.load::<String>("example").unwrap(), None);
+
+            assert!(is_empty(&dir));
+        });
+    }
+
+    #[test]
+    #[cfg(not(feature = "pt-client"))]
+    fn in_memory_running_client_uses_no_files() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let client = unbootstrapped(&rt, &in_memory_config(&dir)).unwrap();
+            let running = start(&client).unwrap();
+
+            running.guardmgr.store_persistent_state().unwrap();
+            let guards: Option<tor_persist::JsonValue> =
+                client.client.statemgr.load("guards").unwrap();
+            assert!(guards.is_some());
+
+            assert!(is_empty(&dir));
+        });
+    }
+
+    /// We must not even try to expand the paths of directories that we won't use.
+    #[test]
+    fn in_memory_client_ignores_directories() {
+        use crate::config::CfgPath;
+
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut unusable = in_memory_config(&dir);
+            unusable
+                .storage()
+                .state_dir(CfgPath::new("${NO_SUCH_VARIABLE}/state".into()))
+                .cache_dir(CfgPath::new("${NO_SUCH_VARIABLE}/cache".into()));
+
+            unbootstrapped(&rt, &unusable).unwrap();
+
+            // Changing the directories makes no difference, so it's allowed.
+            let client = unbootstrapped(&rt, &in_memory_config(&dir)).unwrap();
+            client
+                .reconfigure(&unusable.build().unwrap(), Reconfigure::AllOrNothing)
+                .unwrap();
+        });
+    }
+
+    /// Check that `client` refuses to switch between disk and memory.
+    fn check_cannot_change_in_memory<R: Runtime>(client: &TorClient<R>, new: &TorClientConfig) {
+        for how in [Reconfigure::AllOrNothing, Reconfigure::CheckAllOrNothing] {
+            let err = client.reconfigure(new, how).unwrap_err().into_detail();
+            let ErrorDetail::Reconfigure(err) = err else {
+                panic!("unexpected error {err:?}");
+            };
+            assert!(err.to_string().contains("storage.in_memory"), "{err}");
+        }
+    }
+
+    #[test]
+    fn reconfigure_cannot_change_in_memory() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let in_memory = in_memory_config(&dir);
+            let mut on_disk = in_memory.clone();
+            on_disk.storage().in_memory(false);
+
+            for (old, new) in [(&in_memory, &on_disk), (&on_disk, &in_memory)] {
+                let new = new.build().unwrap();
+                let client = unbootstrapped(&rt, old).unwrap();
+                check_cannot_change_in_memory(&client, &new);
+
+                // In-memory clients can't run if we have pluggable transports.
+                if cfg!(feature = "pt-client") && old.build().unwrap().storage.in_memory {
+                    continue;
+                }
+                start(&client).unwrap();
+                check_cannot_change_in_memory(&client, &new);
+            }
+        });
+    }
+
+    /// With `WarnOnFailures` we get to replace the configuration even though
+    /// we can't change `in_memory`: then the client has to stay in memory.
+    #[test]
+    fn reconfigure_with_warnings_stays_in_memory() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let in_memory = in_memory_config(&dir);
+            let mut on_disk = in_memory.clone();
+            on_disk.storage().in_memory(false);
+
+            let client = unbootstrapped(&rt, &in_memory).unwrap();
+            client
+                .reconfigure(&on_disk.build().unwrap(), Reconfigure::WarnOnFailures)
+                .unwrap();
+            match &*client.client.inner.lock().unwrap() {
+                Inner::NotConstructed(nc) => assert!(nc.config.storage.in_memory),
+                _ => panic!("client is unexpectedly running"),
+            }
+
+            let _ = start(&client);
+            assert!(is_empty(&dir));
+        });
+    }
+
+    /// Check that `err` is what we get if `in_memory` can't work with something else.
+    #[cfg(any(feature = "keymgr", feature = "pt-client"))]
+    fn check_incompatible<T>(result: crate::Result<T>, with: &str) {
+        let Err(err) = result else {
+            panic!("unexpected success");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+        let detail = err.into_detail();
+        assert!(
+            matches!(detail, ErrorDetail::IncompatibleMemoryStorage(what) if what.contains(with)),
+            "{detail:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "keymgr")]
+    fn in_memory_rejects_keystores_on_disk() {
+        use tor_keymgr::config::{
+            CTorClientKeystoreConfigBuilder, CTorServiceKeystoreConfigBuilder,
+        };
+
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let check = |config: &TorClientConfigBuilder, with| {
+                check_incompatible(unbootstrapped(&rt, config), with);
+                let inert = TorClient::with_runtime(rt.clone())
+                    .config(config.build().unwrap())
+                    .create_inert();
+                check_incompatible(inert, with);
+            };
+
+            // The native keystore is the default.
+            for enabled in [BoolOrAuto::Auto, BoolOrAuto::Explicit(true)] {
+                let mut config = in_memory_config(&dir);
+                config.storage().keystore().enabled(enabled);
+                check(&config, "native keystore");
+            }
+
+            // With `ephemeral-keystore`, we can have C Tor keystores
+            // without having a native one.
+            #[cfg(feature = "ephemeral-keystore")]
+            {
+                let mut ephemeral = in_memory_config(&dir);
+                let keystore = ephemeral.storage().keystore();
+                keystore.enabled(BoolOrAuto::Explicit(true));
+                keystore.primary().kind(ArtiKeystoreKind::Ephemeral.into());
+                unbootstrapped(&rt, &ephemeral).unwrap();
+
+                let mut client_store = CTorClientKeystoreConfigBuilder::default();
+                client_store
+                    .id("client".parse().unwrap())
+                    .path(dir.path().join("ctor"));
+                let mut config = ephemeral.clone();
+                let keystore = config.storage().keystore();
+                keystore.ctor().clients().access().push(client_store);
+                check(&config, "C Tor keystore");
+
+                let mut svc_store = CTorServiceKeystoreConfigBuilder::default();
+                svc_store
+                    .id("service".parse().unwrap())
+                    .path(dir.path().join("ctor"))
+                    .nickname("example".to_string().try_into().unwrap());
+                let mut config = ephemeral.clone();
+                let keystore = config.storage().keystore();
+                keystore.ctor().services().access().push(svc_store);
+                check(&config, "C Tor keystore");
+            }
+
+            assert!(is_empty(&dir));
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "onion-service-service")]
+    fn in_memory_rejects_onion_services() {
+        use tor_hsservice::config::OnionServiceConfigBuilder;
+
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let config = in_memory_config(&dir);
+            let svc_config = OnionServiceConfigBuilder::default()
+                .nickname("example".to_string().try_into().unwrap())
+                .build()
+                .unwrap();
+
+            let created = TorClient::<tor_rtcompat::PreferredRuntime>::create_onion_service(
+                &config.build().unwrap(),
+                svc_config.clone(),
+            );
+            check_incompatible(created, "onion services");
+
+            let client = unbootstrapped(&rt, &config).unwrap();
+            check_incompatible(client.launch_onion_service(svc_config), "onion services");
+
+            assert!(is_empty(&dir));
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "pt-client")]
+    fn in_memory_rejects_pluggable_transports() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let client = unbootstrapped(&rt, &in_memory_config(&dir)).unwrap();
+            let started = start(&client).map_err(crate::Error::from);
+            check_incompatible(started, "pluggable transports");
+            assert!(is_empty(&dir));
+        });
+    }
+
+    /// An in-memory client can tell us when it is gone, like any other.
+    #[test]
+    #[cfg(feature = "experimental-api")]
+    fn in_memory_wait_for_stop() {
+        use futures::FutureExt as _;
+
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let client = unbootstrapped(&rt, &in_memory_config(&dir)).unwrap();
+            let mut stopped = Box::pin(client.wait_for_stop());
+            assert!(stopped.as_mut().now_or_never().is_none());
+            drop(client);
+            assert!(stopped.as_mut().now_or_never().is_some());
         });
     }
 }

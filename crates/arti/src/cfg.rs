@@ -567,6 +567,7 @@ mod test {
                 "logging.time_granularity",
                 "path_rules.long_lived_ports",
                 "circuit_timing.disused_circuit_timeout",
+                "storage.in_memory",
                 "storage.port_info_file",
                 "proxy.socket_send_buf_size",
                 "proxy.socket_recv_buf_size",

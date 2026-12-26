@@ -216,10 +216,6 @@ void = "1"
 web-time-compat = { path = "../web-time-compat", version = "0.3.0" }
 zeroize = "1"
 
-# TODO wasm: Remove this once there is a supported wasm StateMgr.
-[target.'cfg(all(target_arch="wasm32", target_os="unknown"))'.dependencies]
-tor-persist = { path = "../tor-persist", version = "0.49.0", features = ["testing"] }
-
 [dev-dependencies]
 anyhow = "1.0.104"
 arti-hardening = { path = "../arti-hardening" }

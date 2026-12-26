@@ -202,6 +202,18 @@
 #cache_dir = "${ARTI_CACHE}"
 #state_dir = "${ARTI_LOCAL_DATA}"
 
+# If set to true, keep all state and cached information in memory only, and
+# ignore cache_dir and state_dir. Everything is lost on exit, so Arti downloads
+# the whole directory and chooses new guards every time it starts.
+#
+# This can't be combined with a native keystore (set `enabled = false` in
+# storage.keystore), with C Tor keystores, or with running onion services, and
+# it does not work at all if Arti was built with support for pluggable
+# transports (the `pt-client` feature).
+#
+# This does not affect port_info_file: set that to "" if you don't want the file.
+#in_memory = false
+
 # A file in which to store a description of the proxy ports we're listening on.
 #
 # This is mostly useful if you've used "auto" in socks_listen, to find out
