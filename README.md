@@ -69,6 +69,12 @@ so that GitHub can link it.
     `keymgr` feature, which `full` includes.
   * New example, [`onion-forget`](crates/arti-client/examples/onion-forget.rs),
     for checking the result by hand.
+  * New option `storage.in_memory`, off by default, to keep all state and
+    cached directory information in memory only. See
+    [Keeping everything in memory](#keeping-everything-in-memory).
+* `tor-persist` and `tor-dirmgr`
+  * In-memory versions of the persistent state (`MemStateMgr`) and of the
+    directory cache (`DirMgrConfig::in_memory`), for `storage.in_memory`.
 * [`arti-hardening`](crates/arti-hardening) (new crate), for the parts that
   concern the whole process:
   * `ZeroizingAllocator`, a global allocator that wipes every block of memory
@@ -114,6 +120,51 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 ```
+
+### Keeping everything in memory
+
+By default, as upstream, Arti stores its guards and other state in
+`storage.state_dir`, and the Tor directory in `storage.cache_dir`. Unless you
+use a keystore, no onion addresses are stored there, but the files show that
+Tor was used, and when. To keep all of it in memory:
+
+```rust
+let config = TorClientConfigBuilder::in_memory().build()?;
+let tor_client = TorClient::create_bootstrapped(config).await?;
+```
+
+or, in a configuration file:
+
+```toml
+[storage]
+in_memory = true
+```
+
+The client then does not create, read or write any state, cache or lock files,
+and ignores `state_dir` and `cache_dir`.
+
+* Everything is lost when the `TorClient` is dropped. Every new client
+  downloads the whole directory again, so starting takes longer than with a
+  cache on disk.
+* Every new client also chooses new guards. Doing that often is bad for
+  anonymity in the long run, because every choice is another chance of picking
+  a malicious relay. If you can, keep one `TorClient` for the whole run of the
+  program.
+* It cannot be combined with things that need files of their own. You get an
+  error of kind `InvalidConfig`:
+  * when creating a client with a native keystore or C Tor keystores. With the
+    `keymgr` feature the native keystore is on by default: set
+    `enabled = false` in `[storage.keystore]`.
+  * when launching an onion service.
+  * when bootstrapping, if `arti-client` was built with the `pt-client`
+    feature, even if no pluggable transports are configured.
+* It cannot be changed with `TorClient::reconfigure`.
+* It covers the files that `arti-client` manages, not swap space or core dumps
+  (`harden_process` disables the latter). The `arti` binary still writes its
+  `storage.port_info_file`, unless you set that to `""`.
+
+The [`in-memory-client`](crates/arti-client/examples/in-memory-client.rs)
+example uses this option. Run it under `strace` to check the result.
 
 ### Checking it
 
